@@ -1,16 +1,18 @@
 """Callback a KIZUNA (M5): el payload y un intento de envío. Los reintentos están en app/services/kizuna_notifications.py.
 
-El payload ya es el que definió KIZUNA. TODO(PENDIENTE-27): faltan la URL y la respuesta esperada (mientras tanto,
-cualquier 2xx es éxito). Pasar al endpoint real solo debe tocar las variables de entorno.
+Contrato del Consent Response API de KIZUNA (INTEGRACION_KIZUNA_CONSENT_RESPONSE.spec.md, secciones 2 y 3): payload
+plano v2 (`identifierId`, `marketingConsentDealer`) y respuesta {IdentifierId, Received, Status, Message}. Pasar de
+KIZUNA UAT a Producción solo toca las variables de entorno y el secreto (TODO(PENDIENTE-38)).
 
-Autenticación (KIZUNA_CALLBACK_AUTH_MODE, INTEGRACION_KIZUNA_OAUTH2.spec.md):
+Autenticación (KIZUNA_CALLBACK_AUTH_MODE):
 - header: KIZUNA_CALLBACK_AUTH_HEADER/_VALUE, como en M5 (header vacío = sin autenticación).
-- oauth2: Bearer obtenido del servidor de autorización de KIZUNA (app/integrations/kizuna_oauth.py). Si el callback
-  responde 401, se renueva el token y se reenvía una vez dentro del mismo intento.
+- oauth2: Bearer del servidor de token de KIZUNA (app/integrations/kizuna_oauth.py; grant password o
+  client_credentials). Si el callback responde 401, se renueva el token y se reenvía una vez dentro del mismo intento.
 """
 
 import asyncio
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -31,6 +33,11 @@ logger = logging.getLogger(__name__)
 
 _ERROR_MAX_LENGTH = 1000
 _BODY_MAX_LENGTH = 500
+# Largo de kizuna_notifications.kizuna_status.
+KIZUNA_STATUS_MAX_LENGTH = 30
+# Status de un 2xx que KIZUNA documentó (sección 2.3): Accepted (aplicado) y Superseded (guardado; existe una solicitud
+# más nueva para la unidad). Los dos son ENVIADO.
+KNOWN_SUCCESS_STATUSES = frozenset({"accepted", "superseded"})
 
 
 class KizunaConfigurationError(RuntimeError):
@@ -38,21 +45,23 @@ class KizunaConfigurationError(RuntimeError):
 
 
 def build_kizuna_payload(consent: Consent, zone: ZoneInfo) -> dict[str, Any]:
-    """Respuesta final de un IdentifierId, con el contrato que definió KIZUNA.
+    """Respuesta final de un IdentifierId, con el contrato del Consent Response API de KIZUNA (v2, sección 3.2).
 
     Única función que arma el payload. Cada registro (principal o copia vinculada, RN-04) se notifica con su propio
-    IdentifierId. Los checks nunca van en null: lo que no se marcó y el marketing de un rechazo (RN-01) van en false.
-    consentDateTime va con el offset de KIZUNA_TIMEZONE (America/Lima: -05:00).
+    identifierId. Los checks nunca van en null: lo que no se marcó y el marketing de un rechazo (RN-01) van en false.
+    consentDateTime va con el offset de KIZUNA_TIMEZONE (America/Lima: -05:00). Cuerpo plano, sin `_request`.
     """
     deleted = consent.is_deleted == 1
     return {
-        "IdentifierId": consent.transaction_id,
+        "identifierId": consent.transaction_id,
+        # El valor guardado (normalizado: sin espacios ni guiones, en mayúsculas). KIZUNA exige que coincida con su
+        # solicitud original (400 Mismatch). TODO(PENDIENTE-39): confirmar que KIZUNA compara ese valor.
         "customerId": consent.customer_id,
         "dealerCode": consent.dealer_code,
         "consentDateTime": to_kizuna_iso(consent.responded_at, zone),
         "personalDataConsent": bool(consent.consent_personal_data),
         "marketingConsentYMDP": not deleted and bool(consent.consent_marketing_yamaha),
-        "marketingConsentDEALER": not deleted and bool(consent.consent_marketing_dealer),
+        "marketingConsentDealer": not deleted and bool(consent.consent_marketing_dealer),
     }
 
 
@@ -65,10 +74,49 @@ class KizunaSendResult:
     error: str | None = None
     # El fallo fue del pedido de token (oauth2), no del callback.
     error_from_token: bool = False
+    # `Status` del cuerpo de la respuesta de KIZUNA (Accepted, Superseded, Invalid...), si lo trajo.
+    kizuna_status: str | None = None
 
 
 def is_retryable_status(status_code: int) -> bool:
     return status_code >= 500 or status_code == 429
+
+
+def is_known_success_status(kizuna_status: str | None) -> bool:
+    """Accepted o Superseded (sin distinguir mayúsculas)."""
+    return kizuna_status is not None and kizuna_status.lower() in KNOWN_SUCCESS_STATUSES
+
+
+@dataclass(frozen=True)
+class KizunaResponseBody:
+    """Lo que interesa del cuerpo de una respuesta del Consent Response API (sección 2.3)."""
+
+    received: bool | None = None
+    status: str | None = None
+
+
+def parse_kizuna_response(response: httpx.Response) -> KizunaResponseBody:
+    """Lee `Received` y `Status` sin distinguir mayúsculas en las claves (3.3, propuesta).
+
+    Un cuerpo vacío o que no sea un objeto JSON no es un error por sí mismo. `Received` solo cuenta si es un booleano
+    JSON; `Status`, si es un texto no vacío (se recorta a KIZUNA_STATUS_MAX_LENGTH). `Message` no se usa (podría traer
+    datos).
+    """
+    try:
+        body = response.json()
+    except ValueError:
+        return KizunaResponseBody()
+    if not isinstance(body, Mapping):
+        return KizunaResponseBody()
+    fields = {str(key).lower(): value for key, value in body.items()}
+    received = fields.get("received")
+    status = fields.get("status")
+    return KizunaResponseBody(
+        received=received if isinstance(received, bool) else None,
+        status=status.strip()[:KIZUNA_STATUS_MAX_LENGTH]
+        if isinstance(status, str) and status.strip()
+        else None,
+    )
 
 
 class KizunaClient:
@@ -162,17 +210,23 @@ class KizunaClient:
         except httpx.HTTPError as exc:
             return KizunaSendResult(ok=False, retryable=True, error=_truncate(f"{type(exc).__name__}: {exc}"))
 
-        if response.is_success:
-            return KizunaSendResult(ok=True, retryable=False, http_status=response.status_code)
+        kizuna = parse_kizuna_response(response)
+        # 2xx con Received=false: KIZUNA no lo aceptó → FALLIDO sin reintento (3.3, propuesta). Un 2xx sin cuerpo,
+        # sin Status o con otro valor es éxito (el notificador lo registra con WARNING).
+        if response.is_success and kizuna.received is not False:
+            return KizunaSendResult(
+                ok=True, retryable=False, http_status=response.status_code, kizuna_status=kizuna.status
+            )
         # El cuerpo se guarda en last_error para diagnosticar (puede traer el documento: no va al log).
         body = response.text[:_BODY_MAX_LENGTH]
         return KizunaSendResult(
             ok=False,
-            retryable=is_retryable_status(response.status_code),
+            retryable=not response.is_success and is_retryable_status(response.status_code),
             http_status=response.status_code,
             error=_truncate(
                 f"HTTP {response.status_code}: {body}" if body else f"HTTP {response.status_code}"
             ),
+            kizuna_status=kizuna.status,
         )
 
 
@@ -186,10 +240,12 @@ def check_kizuna_settings(settings: Settings) -> None:
     - KIZUNA_CALLBACK_ENABLED=false → log WARNING: las notificaciones quedan PENDIENTE y no sale ninguna petición.
     - KIZUNA_CALLBACK_ENABLED=true y configuración incompleta → KizunaConfigurationError: la app no arranca (mismo
       criterio que la API Key y Twilio). Incompleta: sin KIZUNA_CALLBACK_URL; modo header con
-      KIZUNA_CALLBACK_AUTH_HEADER sin su valor; modo oauth2 sin token URL, client_id, client_secret o scope, o con un
-      header configurado; con APP_ENV=production, una URL que no sea https (sección 4.6 del spec OAuth2).
+      KIZUNA_CALLBACK_AUTH_HEADER sin su valor; modo oauth2 con grant password sin token URL, usuario o contraseña, o
+      con grant client_credentials sin token URL, client_id, client_secret o scope, o con un header configurado; con
+      APP_ENV=production, una URL que no sea https (sección 3.6 del spec Consent Response).
     """
     if not settings.kizuna_callback_enabled:
+        # TODO(PENDIENTE-34): en Google Cloud queda apagado hasta que KIZUNA publique el Consent Response API en UAT.
         logger.warning(
             "KIZUNA_CALLBACK_ENABLED=false: NO se envían respuestas a KIZUNA (las notificaciones quedan PENDIENTE)"
         )
@@ -237,14 +293,25 @@ def check_kizuna_settings(settings: Settings) -> None:
 
 
 def _oauth2_problems(settings: Settings) -> list[str]:
-    required = {
-        "KIZUNA_OAUTH_TOKEN_URL": settings.kizuna_oauth_token_url,
-        "KIZUNA_OAUTH_CLIENT_ID": settings.kizuna_oauth_client_id,
-        "KIZUNA_OAUTH_CLIENT_SECRET": settings.kizuna_oauth_client_secret.get_secret_value(),
-        "KIZUNA_OAUTH_SCOPE": settings.kizuna_oauth_scope,
-    }
+    grant = settings.kizuna_oauth_grant_type
+    if grant == "password":
+        # client_id, client_secret y scope son opcionales: el Token API de KIZUNA no los pide.
+        required = {
+            "KIZUNA_OAUTH_TOKEN_URL": settings.kizuna_oauth_token_url,
+            "KIZUNA_OAUTH_USERNAME": settings.kizuna_oauth_username,
+            "KIZUNA_OAUTH_PASSWORD": settings.kizuna_oauth_password.get_secret_value(),
+        }
+    else:
+        required = {
+            "KIZUNA_OAUTH_TOKEN_URL": settings.kizuna_oauth_token_url,
+            "KIZUNA_OAUTH_CLIENT_ID": settings.kizuna_oauth_client_id,
+            "KIZUNA_OAUTH_CLIENT_SECRET": settings.kizuna_oauth_client_secret.get_secret_value(),
+            "KIZUNA_OAUTH_SCOPE": settings.kizuna_oauth_scope,
+        }
     problems = [
-        f"falta {name} (KIZUNA_CALLBACK_AUTH_MODE=oauth2)" for name, value in required.items() if not value
+        f"falta {name} (KIZUNA_CALLBACK_AUTH_MODE=oauth2, KIZUNA_OAUTH_GRANT_TYPE={grant})"
+        for name, value in required.items()
+        if not value
     ]
     if settings.kizuna_callback_auth_header.strip():
         problems.append("KIZUNA_CALLBACK_AUTH_HEADER debe quedar vacío con KIZUNA_CALLBACK_AUTH_MODE=oauth2")

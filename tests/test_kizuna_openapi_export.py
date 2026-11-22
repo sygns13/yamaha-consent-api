@@ -61,6 +61,22 @@ def test_only_referenced_schemas_are_kept() -> None:
     assert not any(name.startswith(("Backoffice", "Dealer", "User")) for name in schemas)
 
 
+def test_the_alternative_identifier_id_name_is_documented() -> None:
+    # INTEGRACION_KIZUNA_CONSENT_RESPONSE.spec.md, 3.8 (criterio R1.12): el esquema publica solo IdentifierId (primer
+    # nombre de AliasChoices); la alternativa va en la descripción del campo y en la del documento.
+    document = kizuna_openapi_document(SERVER)
+    request = document["components"]["schemas"]["ConsentRequestData"]
+    assert "IdentifierId" in request["required"]
+    assert "identifierId" not in request["properties"]
+    description = request["properties"]["IdentifierId"]["description"]
+    assert "`identifierId`" in description
+    assert "IdentifierId e identifierId no coinciden" in description
+    assert "`identifierId`" in document["info"]["description"]
+    # El documento completo (el del BackOffice) no lleva la descripción.
+    full = openapi_document()["components"]["schemas"]["ConsentRequestData"]["properties"]["IdentifierId"]
+    assert "description" not in full
+
+
 def test_the_full_document_is_not_modified() -> None:
     before = json.dumps(openapi_document(), sort_keys=True)
     kizuna_openapi_document(SERVER)

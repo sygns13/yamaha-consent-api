@@ -48,7 +48,7 @@ docker run --rm --network yamaha-consent-api_default \
 docker run --rm --network yamaha-consent-api_default -p 8090:8080 \
   -e APP_ENV=production -e API_KEY_ENABLED=true -e API_KEY=clave-local \
   -e DATABASE_URL=postgresql+asyncpg://postgres:1234@postgres:5432/consents_db \
-  -e KIZUNA_CALLBACK_URL=http://kizuna-mock:8081/kizuna/consent-result \
+  -e KIZUNA_CALLBACK_URL=http://kizuna-mock:8081/ymdp_api/api/consent/consent-response \
   consent-api:local
 curl http://localhost:8090/health    # {"status":"ok","database":"ok"}
 ```
@@ -60,19 +60,31 @@ Run (`--forwarded-allow-ips '*'`). La imagen no incluye `.env`, `tests/`, `mocks
 
 ### Mock de KIZUNA
 
-- `POST /kizuna/consent-result`: valida el payload con el contrato de KIZUNA (`IdentifierId`, `customerId`,
-  `dealerCode`, `consentDateTime`, `personalDataConsent`, `marketingConsentYMDP`, `marketingConsentDEALER`) y
-  responde `200 {"received": true}`.
-- `GET /kizuna/received`: payloads recibidos (con `authenticated`: si llegaron con un Bearer vigente del mock), total
-  de peticiones y `token_requests`. `DELETE /kizuna/received`: reinicia.
-- Simular fallos: `MOCK_FAIL_TIMES=3 docker compose up -d kizuna-mock` (500 las 3 primeras veces) o
-  `MOCK_RESPONSE_DELAY_SECONDS=15` (timeout).
-- OAuth 2.0 (`../requerimientos/INTEGRACION_KIZUNA_OAUTH2.spec.md`, sección 6): `POST /kizuna/oauth/token` imita al
-  Entra ID de KIZUNA (client credentials; `mock-client` / `mock-secret`, configurables con `MOCK_CLIENT_ID` /
-  `MOCK_CLIENT_SECRET`). `MOCK_REQUIRE_AUTH=true docker compose up -d kizuna-mock` hace que el callback exija ese
-  Bearer; `MOCK_TOKEN_FAIL_TIMES=N` falla los primeros N pedidos de token; `DELETE /kizuna/oauth/tokens` revoca los
-  tokens emitidos. Después de actualizar el mock: `docker compose up -d --build kizuna-mock`.
-- Probar la API en modo `oauth2` contra el mock: en el `.env`, `KIZUNA_CALLBACK_AUTH_MODE=oauth2`,
+Imita las rutas reales de KIZUNA (`../requerimientos/INTEGRACION_KIZUNA_CONSENT_RESPONSE.spec.md`, 3.7), con
+`<base>` = `http://localhost:8081/ymdp_api`. Después de actualizar el mock: `docker compose up -d --build kizuna-mock`.
+
+- `POST /ymdp_api/token`: Token API de KIZUNA, OAuth 2.0 password grant (form-urlencoded `grant_type=password`,
+  `username`, `password`; `mock-user` / `mock-password`, configurables con `MOCK_USERNAME` / `MOCK_PASSWORD`).
+  `200 {"access_token", "token_type": "bearer", "expires_in"}`; credenciales malas → `400 invalid_grant`.
+- `POST /ymdp_api/api/consent/consent-response`: Consent Response API. Valida el contrato v2 (`identifierId`,
+  `customerId`, `dealerCode`, `consentDateTime` con offset, `personalDataConsent`, `marketingConsentYMDP`,
+  `marketingConsentDealer`; largos 50/50/30) y responde con el cuerpo de KIZUNA
+  (`{"IdentifierId", "Received", "Status", "Message"}`): `200 Accepted` o, inválido, `400 Invalid`.
+  `MOCK_CONSENT_STATUS=Superseded|Mismatch|NotFound|Error` fuerza las otras respuestas. `POST /kizuna/consent-result`
+  es un alias (mismo contrato).
+- `GET /kizuna/received`: lo que el mock aceptó (con `authenticated`: si llegó con un Bearer vigente del mock, y
+  `kizuna_status`), total de peticiones y `token_requests`. `DELETE /kizuna/received`: reinicia.
+- Simular fallos: `MOCK_FAIL_TIMES=3 docker compose up -d kizuna-mock` (`500 Error` las 3 primeras veces) o
+  `MOCK_RESPONSE_DELAY_SECONDS=15` (timeout). `MOCK_REQUIRE_AUTH=true docker compose up -d kizuna-mock` hace que el
+  callback exija un Bearer emitido por el mock; `MOCK_TOKEN_FAIL_TIMES=N` falla los primeros N pedidos de token;
+  `DELETE /kizuna/oauth/tokens` revoca los tokens emitidos.
+- Probar la API como en Google Cloud (Token API de KIZUNA): en el `.env`, `KIZUNA_CALLBACK_ENABLED=true`,
+  `KIZUNA_CALLBACK_AUTH_MODE=oauth2`, `KIZUNA_OAUTH_GRANT_TYPE=password`,
+  `KIZUNA_OAUTH_TOKEN_URL=http://localhost:8081/ymdp_api/token`, `KIZUNA_OAUTH_USERNAME=mock-user` y
+  `KIZUNA_OAUTH_PASSWORD=mock-password` (la `KIZUNA_CALLBACK_URL` del `.env.example` ya apunta al mock).
+- Modo `client_credentials` (historial, `../requerimientos/INTEGRACION_KIZUNA_OAUTH2.spec.md`, sección 6):
+  `POST /kizuna/oauth/token` imita a Entra ID (`mock-client` / `mock-secret`, `MOCK_CLIENT_ID` / `MOCK_CLIENT_SECRET`).
+  En el `.env`: `KIZUNA_OAUTH_GRANT_TYPE=client_credentials`,
   `KIZUNA_OAUTH_TOKEN_URL=http://localhost:8081/kizuna/oauth/token`, `KIZUNA_OAUTH_CLIENT_ID=mock-client`,
   `KIZUNA_OAUTH_CLIENT_SECRET=mock-secret` y `KIZUNA_OAUTH_SCOPE=api://kizuna-mock/.default`.
 
@@ -104,6 +116,13 @@ uv run alembic downgrade base                           # revierte todo el esque
   las 7 tablas de consentimientos.
 - Tras migrar, en cada entorno y una sola vez: `REVOKE UPDATE, DELETE ON audit_logs FROM consent_app;` (la bitácora es
   solo inserción; la purga de la CLI usa `consent_owner`).
+
+### Migración de la salida hacia KIZUNA
+
+- `b5a099c1a2b8_kizuna_consent_response` (`../requerimientos/INTEGRACION_KIZUNA_CONSENT_RESPONSE.spec.md`, 3.4): agrega
+  `kizuna_notifications.kizuna_status` (`varchar(30)`) y pasa al contrato v2 (`identifierId`,
+  `marketingConsentDealer`) el payload de las notificaciones **no enviadas** (`PENDIENTE` y `FALLIDO`); las `ENVIADO`
+  no cambian. Su downgrade lo revierte. La columna hereda los permisos de tabla de `consent_app` (sin `GRANT` nuevo).
 
 El CSV de Ubigeo se generó **una sola vez** desde la fuente fijada a un commit (sección 4.8 del spec del BackOffice) y
 está versionado junto con `alembic/data/UBIGEO_FUENTE.md` (fuente, hashes, conteos, registro excluido y licencia MIT).
@@ -229,8 +248,11 @@ Los tests de punta a punta recorren el flujo completo:
 2. El cliente abre el enlace y envía sus respuestas.
 3. El backend envía el callback al mock de KIZUNA.
 
-Cubren aceptación, RN-01, RN-04 y RN-05. Los callbacks salen por HTTP real al mock de docker compose (`docker compose up -d`). Si el mock no
-responde, se saltan; otra URL: `KIZUNA_MOCK_URL=http://host:puerto`.
+Cubren aceptación, RN-01, RN-04 y RN-05, más el callback autenticado con el Token API (password grant) y con
+`client_credentials`. Los callbacks salen por HTTP real al mock de docker compose (`docker compose up -d --build
+kizuna-mock`). Si el mock no responde, se saltan; otra URL: `KIZUNA_MOCK_URL=http://host:puerto`. Los dos tests
+autenticados pasan también con el mock levantado con `MOCK_REQUIRE_AUTH=true` (`pytest -m integration -k "oauth2 or
+password"`; los demás, en modo `header`, necesitan el mock sin esa variable).
 
 ## Postman
 
@@ -240,7 +262,14 @@ BackOffice. Variables: `base_url`, `api_key`, `token`, `transaction_id` (el `Ide
 
 Carpeta **KIZUNA vía Cloud Run IAM** (Producción, `../requerimientos/INTEGRACION_KIZUNA_CLOUD_RUN_IAM.spec.md`):
 variables `kizuna_api_url` (URL del servicio privado `consent-api-kizuna`) y `kizuna_id_token` (ID token de Google de
-la cuenta de servicio `kizuna-caller`, obtenido fuera de Postman; se pega en *Current value*).
+la cuenta de servicio `kizuna-caller`, obtenido fuera de Postman; se pega en *Current value*). El alta acepta el ID
+como `IdentifierId` o `identifierId` (las respuestas usan `IdentifierId`).
+
+Carpeta **KIZUNA salida (Token + Consent Response)** (`../requerimientos/INTEGRACION_KIZUNA_CONSENT_RESPONSE.spec.md`,
+3.9): el Token API de KIZUNA (password grant) y su Consent Response API, con ejemplos de las seis respuestas. Variables
+`kizuna_base_url` (por defecto el mock, `http://localhost:8081/ymdp_api`), `kizuna_username`, `kizuna_password` (solo
+en *Current value*; nunca en la colección) y `kizuna_access_token` (lo guarda el request del token). Para verificar
+KIZUNA UAT basta cambiar `kizuna_base_url` y las credenciales.
 
 Carpeta **BackOffice** (sin API Key): variable `backoffice_base_url`; Postman guarda la cookie `__session` del login y
 la envía sola. Las mutaciones ya llevan `X-Requested-With: XMLHttpRequest`. Usuario y contraseña en `bo_username` y
@@ -352,12 +381,17 @@ printf '%s' "postgresql+asyncpg://consent_app:$CLAVE_APP@/consents_db?host=/clou
 read -rs TWILIO_AUTH_TOKEN
 printf '%s' "$TWILIO_AUTH_TOKEN" | gcloud secrets create TWILIO_AUTH_TOKEN --replication-policy=automatic --data-file=-
 
-# Cuando KIZUNA entregue su client_secret de Entra ID (INTEGRACION_KIZUNA_OAUTH2.spec.md, PENDIENTE-26):
-read -rs KZ_SECRET
-printf '%s' "$KZ_SECRET" | gcloud secrets create KIZUNA_OAUTH_CLIENT_SECRET --replication-policy=automatic --data-file=-
+# Contraseña del Token API de KIZUNA, cuando KIZUNA la entregue (INTEGRACION_KIZUNA_CONSENT_RESPONSE.spec.md,
+# PENDIENTE-35). El usuario no es secreto: va en KIZUNA_OAUTH_USERNAME de la copia local de deploy/cloudrun.env.yaml.
+read -rs KZ_PASS
+printf '%s' "$KZ_PASS" | gcloud secrets create KIZUNA_OAUTH_PASSWORD --replication-policy=automatic --data-file=-
 
-unset CLAVE_APP TWILIO_AUTH_TOKEN KZ_SECRET
+unset CLAVE_APP TWILIO_AUTH_TOKEN KZ_PASS
 ```
+
+`KIZUNA_OAUTH_CLIENT_SECRET` no se crea: el Token API de KIZUNA no pide `client_id` ni `client_secret`. Si algún día
+los entregara, el `client_id` va en `KIZUNA_OAUTH_CLIENT_ID` y el secreto en `KIZUNA_OAUTH_CLIENT_SECRET`, sin cambiar
+código.
 
 Para cambiar un secreto, se agrega una versión con `printf '%s' "<nuevo>" | gcloud secrets versions add <NOMBRE>
 --data-file=-` y se vuelve a desplegar (paso 4).
@@ -444,9 +478,9 @@ gcloud run services update consent-api-kizuna --region=$REGION --add-custom-audi
   `--allow-unauthenticated` ni `--no-invoker-iam-check` en este servicio: la API verifica el token igual, pero la
   primera barrera es Cloud Run (verificación en el paso 5).
 - `--set-secrets` reemplaza todos los secretos del servicio, y los dos servicios llevan los mismos. Cuando exista
-  `KIZUNA_OAUTH_CLIENT_SECRET`, agregar `,KIZUNA_OAUTH_CLIENT_SECRET=KIZUNA_OAUTH_CLIENT_SECRET:latest` (en Producción el
-  callback usa `KIZUNA_CALLBACK_AUTH_MODE=oauth2`; `KIZUNA_CALLBACK_AUTH_VALUE` solo se usa en el modo `header`). Para
-  fijar una versión concreta, usar `:<número>` en vez de `:latest`.
+  `KIZUNA_OAUTH_PASSWORD`, agregar `,KIZUNA_OAUTH_PASSWORD=KIZUNA_OAUTH_PASSWORD:latest` (en Google Cloud el callback
+  usa `KIZUNA_CALLBACK_AUTH_MODE=oauth2` con `KIZUNA_OAUTH_GRANT_TYPE=password`; `KIZUNA_CALLBACK_AUTH_VALUE` solo se
+  usa en el modo `header`). Para fijar una versión concreta, usar `:<número>` en vez de `:latest`.
 - Si falta un dato obligatorio la app no arranca y el deploy falla, y la revisión anterior sigue activa: la
   configuración de Twilio con `TWILIO_SEND_ENABLED=true`, la de KIZUNA con `KIZUNA_CALLBACK_ENABLED=true`, o
   `KIZUNA_INBOUND_AUTH=cloud_run_iam` fuera de `API_SURFACE=kizuna` o sin `KIZUNA_ID_TOKEN_*` (o con `<PROJECT_ID>`
@@ -498,7 +532,7 @@ completo y verificación: `GUIA_DESPLIEGUE_PRODUCCION_GCP.md`, sección 19, del 
 
 1. **Imagen** nueva (paso 2). El CSV de Ubigeo viaja en ella (`alembic/data/ubigeo_inei.csv`, SHA-256 en
    `alembic/data/UBIGEO_FUENTE.md`).
-2. **Migraciones** con `consent_owner` (paso 3): `alembic current` → `b6b72cd353a6`.
+2. **Migraciones** con `consent_owner` (paso 3): `alembic current` → `b6b72cd353a6` o posterior (hoy `b5a099c1a2b8`).
 3. **SQL una sola vez** con `consent_owner`: `REVOKE UPDATE, DELETE ON audit_logs FROM consent_app;` y verificar que
    `consent_app` tiene `SELECT, INSERT, UPDATE, DELETE` en las 11 tablas nuevas (llegan por el `ALTER DEFAULT
    PRIVILEGES`) y solo `SELECT, INSERT` en `audit_logs`.
@@ -528,10 +562,13 @@ migraciones (`alembic downgrade b7c2d9e41f60`) borra las 11 tablas y sus datos: 
 
 - `TWILIO_SEND_ENABLED=true`: cuando la plantilla esté aprobada por Meta y se conozca `TWILIO_CONTENT_SID`
   (PENDIENTE-07 y PENDIENTE-15).
-- `KIZUNA_CALLBACK_ENABLED=false` hasta tener la URL del endpoint real de KIZUNA (PENDIENTE-27) y sus datos de
-  OAuth 2.0 (token URL, `client_id`, `client_secret` y scope de su Entra ID, PENDIENTE-26; ver
-  `../requerimientos/INTEGRACION_KIZUNA_OAUTH2.spec.md`). El payload ya es el definido por KIZUNA y cualquier `2xx` se
-  toma como éxito. Al encenderlo, el reproceso del arranque envía las notificaciones acumuladas.
+- `KIZUNA_CALLBACK_ENABLED=false` hasta que KIZUNA publique el Consent Response API en UAT (PENDIENTE-34) y entregue
+  el usuario y la contraseña del Token API (PENDIENTE-35); ver
+  `../requerimientos/INTEGRACION_KIZUNA_CONSENT_RESPONSE.spec.md` y `../GUIA_ACTUALIZACION_GCP_KIZUNA_CONSENT_RESPONSE.md`.
+  El payload es el contrato v2 de KIZUNA; `Accepted` y `Superseded` son éxito y el `Status` queda en
+  `kizuna_notifications.kizuna_status`. Al encenderlo, el reproceso del arranque envía las notificaciones acumuladas
+  (antes, actualizar su `target_url`: guía de Producción, 15). KIZUNA Producción: solo variables y secreto
+  (PENDIENTE-38).
 - `DOCS_ENABLED` (PENDIENTE-12), `PRIVACY_POLICY_URL` (PENDIENTE-14) y el dominio de la landing en
   `CORS_ALLOWED_ORIGINS` / `LANDING_BASE_URL` (PENDIENTE-15).
 - BackOffice: región para el rewrite de Firebase (PENDIENTE-09), dominio propio en `BACKOFFICE_BASE_URL`

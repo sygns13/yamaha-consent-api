@@ -71,18 +71,24 @@ class Settings(BaseSettings):
     twilio_timeout_seconds: float = Field(default=10, gt=0)
     phone_country_prefix: str = "51"
 
-    # --- Notificación a KIZUNA ---
-    # TODO(PENDIENTE-27): URL y respuesta esperada del callback real (el payload ya está definido; la autenticación es
-    # OAuth 2.0, INTEGRACION_KIZUNA_OAUTH2.spec.md).
+    # --- Notificación a KIZUNA (INTEGRACION_KIZUNA_CONSENT_RESPONSE.spec.md) ---
     kizuna_callback_enabled: bool = False
-    kizuna_callback_url: str = "http://kizuna-mock:8081/kizuna/consent-result"
+    # Consent Response API de KIZUNA: <base>/api/consent/consent-response. Por defecto, el mock de docker compose con
+    # la API en el host. TODO(PENDIENTE-38): URLs de KIZUNA Producción (hoy UAT).
+    kizuna_callback_url: str = "http://localhost:8081/ymdp_api/api/consent/consent-response"
     # header: KIZUNA_CALLBACK_AUTH_HEADER/_VALUE (header vacío = sin autenticación; comportamiento de M5).
-    # oauth2: client credentials contra el servidor de autorización de KIZUNA (Entra ID), sección 4 del spec OAuth2.
+    # oauth2: Bearer del servidor de token de KIZUNA (KIZUNA_OAUTH_GRANT_TYPE elige el grant).
     kizuna_callback_auth_mode: Literal["header", "oauth2"] = "header"
     kizuna_callback_auth_header: str = ""
     kizuna_callback_auth_value: SecretStr = SecretStr("")
-    # TODO(PENDIENTE-26): token URL, client_id, client_secret y scope que entregue KIZUNA.
+    # client_credentials: K1 del spec OAuth2 (Entra ID, historial). password: Token API propio de KIZUNA
+    # (<base>/token, usuario y contraseña).
+    kizuna_oauth_grant_type: Literal["client_credentials", "password"] = "client_credentials"
     kizuna_oauth_token_url: str = ""
+    # Grant password: usuario y contraseña del Token API. TODO(PENDIENTE-35): los de UAT aún no se entregaron.
+    kizuna_oauth_username: str = ""
+    kizuna_oauth_password: SecretStr = SecretStr("")
+    # Obligatorios con client_credentials; con password se envían solo si están configurados.
     kizuna_oauth_client_id: str = ""
     kizuna_oauth_client_secret: SecretStr = SecretStr("")
     # Un solo valor. En Entra ID con client credentials: <recurso>/.default.
@@ -138,6 +144,7 @@ class Settings(BaseSettings):
         "smtp_security",
         "kizuna_callback_auth_mode",
         "kizuna_oauth_client_auth_method",
+        "kizuna_oauth_grant_type",
         "api_surface",
         "kizuna_inbound_auth",
         mode="before",
@@ -147,7 +154,11 @@ class Settings(BaseSettings):
         return value.strip().lower() if isinstance(value, str) else value
 
     @field_validator(
-        "kizuna_oauth_token_url", "kizuna_oauth_client_id", "kizuna_oauth_scope", "kizuna_id_token_email"
+        "kizuna_oauth_token_url",
+        "kizuna_oauth_client_id",
+        "kizuna_oauth_scope",
+        "kizuna_oauth_username",
+        "kizuna_id_token_email",
     )
     @classmethod
     def _strip_oauth_value(cls, value: str) -> str:

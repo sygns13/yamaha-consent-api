@@ -45,8 +45,14 @@ ACCEPT = {"personalDataConsent": True, "marketingConsentYMDP": False, "marketing
 REJECT_ALL = {"personalDataConsent": False, "marketingConsentYMDP": False, "marketingConsentDEALER": False}
 
 
-def checks(payload: dict[str, Any]) -> tuple[bool | None, bool | None, bool | None]:
-    return payload["personalDataConsent"], payload["marketingConsentYMDP"], payload["marketingConsentDEALER"]
+def checks(queried: dict[str, Any]) -> tuple[bool | None, bool | None, bool | None]:
+    """Checks de la consulta de KIZUNA (contrato v1.4, sin cambios: marketingConsentDEALER)."""
+    return queried["personalDataConsent"], queried["marketingConsentYMDP"], queried["marketingConsentDEALER"]
+
+
+def callback_checks(payload: dict[str, Any]) -> tuple[bool, bool, bool]:
+    """Checks del callback (contrato v2 del Consent Response API: marketingConsentDealer)."""
+    return payload["personalDataConsent"], payload["marketingConsentYMDP"], payload["marketingConsentDealer"]
 
 
 @pytest.fixture
@@ -63,7 +69,7 @@ async def kizuna_mock() -> AsyncIterator[httpx.AsyncClient]:
 @pytest.fixture(autouse=True)
 def e2e_settings(test_settings: Settings) -> Settings:
     test_settings.kizuna_callback_enabled = True
-    test_settings.kizuna_callback_url = f"{MOCK_URL}/kizuna/consent-result"
+    test_settings.kizuna_callback_url = f"{MOCK_URL}/ymdp_api/api/consent/consent-response"
     # Por si el contenedor tiene MOCK_FAIL_TIMES: esperas cortas entre reintentos.
     test_settings.kizuna_callback_backoff_seconds = [0.2]
     test_settings.privacy_policy_url = "https://www.yamaha.com.pe/politica-de-privacidad"
@@ -104,10 +110,10 @@ class LocalFlow:
         )
 
     async def kizuna_received(self) -> dict[str, dict[str, Any]]:
-        """Payloads que recibió el mock de KIZUNA, por IdentifierId."""
+        """Payloads que recibió el mock de KIZUNA (Received=true), por identifierId."""
         received = (await self.mock.get("/kizuna/received")).json()["received"]
         payloads = [item["payload"] for item in received]
-        by_id = {payload["IdentifierId"]: payload for payload in payloads}
+        by_id = {payload["identifierId"]: payload for payload in payloads}
         assert len(by_id) == len(payloads), "KIZUNA recibió dos veces el mismo IdentifierId"
         return by_id
 
@@ -169,24 +175,29 @@ async def test_accepted(flow: LocalFlow, e2e_settings: Settings) -> None:
     callbacks = await flow.kizuna_received()
     assert list(callbacks) == ["TRX-OK-1"]
     callback = callbacks["TRX-OK-1"]
+    # Contrato v2 del Consent Response API de KIZUNA.
     assert {k: v for k, v in callback.items() if k != "consentDateTime"} == {
-        "IdentifierId": "TRX-OK-1",
+        "identifierId": "TRX-OK-1",
         "customerId": "12345678",
         "dealerCode": "DEALER-001",
         "personalDataConsent": True,
         "marketingConsentYMDP": False,
-        "marketingConsentDEALER": True,
+        "marketingConsentDealer": True,
     }
     # Hora de Lima.
     assert callback["consentDateTime"].endswith("-05:00")
     notification = (await flow.notifications())["TRX-OK-1"]
-    assert (notification.status, notification.attempts) == (NotificationStatus.ENVIADO, 1)
+    assert (notification.status, notification.attempts, notification.kizuna_status) == (
+        NotificationStatus.ENVIADO,
+        1,
+        "Accepted",
+    )
 
     # La consulta de KIZUNA coincide con el callback, y el enlace ya no sirve.
     queried = await flow.kizuna_queries("TRX-OK-1")
     assert (queried["status"], checks(queried), queried["consentDateTime"]) == (
         "ACEPTADO",
-        checks(callback),
+        callback_checks(callback),
         callback["consentDateTime"],
     )
     assert (await flow.customer_opens(token))["linkStatus"] == "USED"
@@ -208,12 +219,12 @@ async def test_rn01_all_unchecked(flow: LocalFlow) -> None:
     assert submitted.json() == {"status": "NO_ACEPTADO"}
 
     callback = (await flow.kizuna_received())["TRX-RN01-1"]
-    assert checks(callback) == (False, False, False)
+    assert callback_checks(callback) == (False, False, False)
     assert (callback["customerId"], callback["dealerCode"]) == ("12345678", "DEALER-001")
 
     queried = await flow.kizuna_queries("TRX-RN01-1")
     assert (queried["status"], queried["isDeleted"]) == ("NO_ACEPTADO", 1)
-    assert checks(queried) == checks(callback)
+    assert checks(queried) == callback_checks(callback)
     assert (await flow.notifications())["TRX-RN01-1"].status == NotificationStatus.ENVIADO
 
 
@@ -245,9 +256,9 @@ async def test_rn04_new_transaction_id_while_pending(flow: LocalFlow) -> None:
     # KIZUNA recibe el callback con el ID anterior (registro existente) y, además, uno con el ID nuevo.
     callbacks = await flow.kizuna_received()
     assert sorted(callbacks) == ["TRX-RN04-1", "TRX-RN04-2"]
-    assert checks(callbacks["TRX-RN04-1"]) == (True, False, True)
+    assert callback_checks(callbacks["TRX-RN04-1"]) == (True, False, True)
     for transaction_id in ("TRX-RN04-1", "TRX-RN04-2"):
-        assert checks(callbacks[transaction_id]) == checks(callbacks["TRX-RN04-1"])
+        assert callback_checks(callbacks[transaction_id]) == callback_checks(callbacks["TRX-RN04-1"])
         assert callbacks[transaction_id]["consentDateTime"] == callbacks["TRX-RN04-1"]["consentDateTime"]
         assert (await flow.kizuna_queries(transaction_id))["status"] == "ACEPTADO"
 
@@ -263,7 +274,7 @@ async def test_rn04_new_transaction_id_after_acceptance(flow: LocalFlow) -> None
 
     callbacks = await flow.kizuna_received()
     assert sorted(callbacks) == ["TRX-RN04A-1", "TRX-RN04A-2"]
-    assert checks(callbacks["TRX-RN04A-2"]) == checks(callbacks["TRX-RN04A-1"])
+    assert callback_checks(callbacks["TRX-RN04A-2"]) == callback_checks(callbacks["TRX-RN04A-1"])
     assert callbacks["TRX-RN04A-2"]["consentDateTime"] == callbacks["TRX-RN04A-1"]["consentDateTime"]
 
 
@@ -334,8 +345,52 @@ async def test_accepted_with_oauth2(flow: LocalFlow, e2e_settings: Settings) -> 
     if "token_requests" not in listing:
         pytest.fail("El contenedor del mock es anterior a K1: docker compose up -d --build kizuna-mock")
     assert listing["token_requests"] == 1
-    assert [(item["payload"]["IdentifierId"], item["authenticated"]) for item in listing["received"]] == [
+    assert [(item["payload"]["identifierId"], item["authenticated"]) for item in listing["received"]] == [
         ("TRX-OAUTH-1", True)
     ]
     notification = (await flow.notifications())["TRX-OAUTH-1"]
     assert (notification.status, notification.attempts) == (NotificationStatus.ENVIADO, 1)
+
+
+# --- Token API de KIZUNA (password grant) + Consent Response API (INTEGRACION_KIZUNA_CONSENT_RESPONSE.spec.md, R1.9) ---
+
+
+async def test_accepted_with_kizuna_token_api_password_grant(flow: LocalFlow, e2e_settings: Settings) -> None:
+    """El callback viaja autenticado con un Bearer del Token API del mock (password grant), a las rutas de KIZUNA.
+
+    Credenciales del contenedor: MOCK_USERNAME / MOCK_PASSWORD (por defecto mock-user / mock-password); si se
+    cambiaron, exportar las mismas en el entorno del test. Pasa también con el contenedor levantado con
+    MOCK_REQUIRE_AUTH=true (el mock rechaza con 401 cualquier callback sin un Bearer emitido por él).
+    """
+    e2e_settings.kizuna_callback_auth_mode = "oauth2"
+    e2e_settings.kizuna_oauth_grant_type = "password"
+    e2e_settings.kizuna_oauth_token_url = f"{MOCK_URL}/ymdp_api/token"
+    e2e_settings.kizuna_oauth_username = os.getenv("MOCK_USERNAME", "mock-user")
+    e2e_settings.kizuna_oauth_password = SecretStr(os.getenv("MOCK_PASSWORD", "mock-password"))
+
+    _, token = await flow.kizuna_sends("TRX-PWD-1")
+    assert token is not None
+    assert (await flow.customer_submits(token, ACCEPT)).json() == {"status": "ACEPTADO"}
+
+    listing = (await flow.mock.get("/kizuna/received")).json()
+    (item,) = listing["received"]
+    if "kizuna_status" not in item:
+        pytest.fail("El contenedor del mock es anterior a R1: docker compose up -d --build kizuna-mock")
+    assert listing["token_requests"] == 1
+    assert (item["authenticated"], item["kizuna_status"]) == (True, "Accepted")
+    assert set(item["payload"]) == {
+        "identifierId",
+        "customerId",
+        "dealerCode",
+        "consentDateTime",
+        "personalDataConsent",
+        "marketingConsentYMDP",
+        "marketingConsentDealer",
+    }
+    assert callback_checks(item["payload"]) == (True, False, True)
+    notification = (await flow.notifications())["TRX-PWD-1"]
+    assert (notification.status, notification.attempts, notification.kizuna_status) == (
+        NotificationStatus.ENVIADO,
+        1,
+        "Accepted",
+    )

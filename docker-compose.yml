@@ -32,8 +32,14 @@ services:
     environment:
       MOCK_FAIL_TIMES: ${MOCK_FAIL_TIMES:-0}
       MOCK_RESPONSE_DELAY_SECONDS: ${MOCK_RESPONSE_DELAY_SECONDS:-0}
-      # OAuth 2.0 (INTEGRACION_KIZUNA_OAUTH2.spec.md, sección 6): token endpoint POST /kizuna/oauth/token.
+      # Rutas de KIZUNA (INTEGRACION_KIZUNA_CONSENT_RESPONSE.spec.md, 3.7): POST /ymdp_api/token (password grant,
+      # MOCK_USERNAME / MOCK_PASSWORD) y POST /ymdp_api/api/consent/consent-response (MOCK_CONSENT_STATUS fuerza
+      # Accepted, Superseded, Mismatch, NotFound o Error).
       MOCK_REQUIRE_AUTH: ${MOCK_REQUIRE_AUTH:-false}
+      MOCK_USERNAME: ${MOCK_USERNAME:-mock-user}
+      MOCK_PASSWORD: ${MOCK_PASSWORD:-mock-password}
+      MOCK_CONSENT_STATUS: ${MOCK_CONSENT_STATUS:-Accepted}
+      # client_credentials (INTEGRACION_KIZUNA_OAUTH2.spec.md, sección 6): POST /kizuna/oauth/token.
       MOCK_CLIENT_ID: ${MOCK_CLIENT_ID:-mock-client}
       MOCK_CLIENT_SECRET: ${MOCK_CLIENT_SECRET:-mock-secret}
       MOCK_TOKEN_EXPIRES_IN: ${MOCK_TOKEN_EXPIRES_IN:-3600}
@@ -55,7 +61,7 @@ services:
     environment:
       # Dentro de la red de compose los servicios se llaman por su nombre.
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-1234}@postgres:5432/${POSTGRES_DB:-consents_db}
-      KIZUNA_CALLBACK_URL: http://kizuna-mock:8081/kizuna/consent-result
+      KIZUNA_CALLBACK_URL: http://kizuna-mock:8081/ymdp_api/api/consent/consent-response
       SMTP_HOST: mailpit
       SMTP_PORT: "1025"
       PORT: "8000"

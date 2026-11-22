@@ -664,6 +664,121 @@ async def test_body_without_request_wrapper_returns_422(api_client: httpx.AsyncC
     assert response.json()["detail"][0]["loc"] == ["body", "_request"]
 
 
+# --- identifierId como nombre alternativo (INTEGRACION_KIZUNA_CONSENT_RESPONSE.spec.md, 3.8; criterio R1.12) ---
+
+
+def with_lowercase_id(transaction_id: str, **overrides: Any) -> dict[str, Any]:
+    """`_request` con identifierId (el nombre del correo de KIZUNA del 02/11/2026) en lugar de IdentifierId."""
+    data = {key: value for key, value in BODY.items() if key != "IdentifierId"}
+    return {"_request": {**data, "identifierId": transaction_id, **overrides}}
+
+
+async def test_identifier_id_in_lowercase_creates_the_record(
+    api_client: httpx.AsyncClient, session_factory: Sessions, whatsapp_sender: RecordingWhatsAppSender
+) -> None:
+    response = await api_client.post(URL, json=with_lowercase_id("TRX-000123"))
+
+    assert response.status_code == 201
+    # La respuesta sigue con IdentifierId (contrato v1.4).
+    assert response.json() == {
+        "IdentifierId": "TRX-000123",
+        "result": "CREATED",
+        "affectedIdentifierId": "TRX-000123",
+        "status": "PENDIENTE",
+        "whatsapp": {"status": "queued", "errorCode": None},
+    }
+    consent = await get_consent(session_factory, "TRX-000123")
+    assert (consent.customer_id, consent.full_name) == ("12345678", "JUAN PÉREZ GÓMEZ")
+    assert len(whatsapp_sender.calls) == 1
+
+
+async def test_identifier_id_in_lowercase_follows_rn04(
+    api_client: httpx.AsyncClient, session_factory: Sessions, whatsapp_sender: RecordingWhatsAppSender
+) -> None:
+    await post(api_client)
+
+    # Reenvío del mismo ID con el otro nombre: 200 UPDATED sobre el mismo registro, sin WhatsApp nuevo.
+    resend = await api_client.post(URL, json=with_lowercase_id("TRX-000123", customerPhone="911222333"))
+    assert resend.status_code == 200
+    assert (resend.json()["IdentifierId"], resend.json()["affectedIdentifierId"]) == (
+        "TRX-000123",
+        "TRX-000123",
+    )
+    assert (await get_consent(session_factory, "TRX-000123")).phone == "911222333"
+
+    # ID nuevo para el mismo cliente y dealer: copia vinculada (200), como con IdentifierId.
+    new_id = await api_client.post(URL, json=with_lowercase_id("TRX-000999"))
+    assert new_id.status_code == 200
+    assert (new_id.json()["IdentifierId"], new_id.json()["affectedIdentifierId"]) == (
+        "TRX-000999",
+        "TRX-000123",
+    )
+    assert (await get_consent(session_factory, "TRX-000999")).source_transaction_id == "TRX-000123"
+    assert len(whatsapp_sender.calls) == 1
+
+    # La consulta responde con IdentifierId (las respuestas no cambian).
+    query = await api_client.get(f"{URL}/TRX-000999")
+    assert query.status_code == 200
+    assert query.json()["IdentifierId"] == "TRX-000999"
+    assert "identifierId" not in query.json()
+
+
+async def test_both_names_with_the_same_value_are_accepted(
+    api_client: httpx.AsyncClient, session_factory: Sessions
+) -> None:
+    response = await post(api_client, identifierId="TRX-000123")
+    assert response.status_code == 201
+    assert response.json()["IdentifierId"] == "TRX-000123"
+    assert await count(session_factory, Consent) == 1
+
+
+async def test_both_names_with_different_values_return_422(
+    api_client: httpx.AsyncClient, session_factory: Sessions, whatsapp_sender: RecordingWhatsAppSender
+) -> None:
+    response = await post(api_client, identifierId="TRX-OTRO")
+
+    assert response.status_code == 422
+    assert response.json() == {
+        "detail": [
+            {
+                "type": "value_error",
+                "loc": ["body", "_request", "IdentifierId"],
+                "msg": "IdentifierId e identifierId no coinciden",
+            }
+        ]
+    }
+    assert await count(session_factory, Consent) == 0
+    assert whatsapp_sender.calls == []
+
+
+async def test_without_either_name_returns_422_on_identifier_id(api_client: httpx.AsyncClient) -> None:
+    data = {key: value for key, value in BODY.items() if key != "IdentifierId"}
+    response = await api_client.post(URL, json={"_request": data})
+
+    assert response.status_code == 422
+    assert response.json()["detail"] == [
+        {"type": "missing", "loc": ["body", "_request", "IdentifierId"], "msg": "Campo obligatorio"}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [("", "No puede estar vacío"), ("   ", "El IdentifierId no puede estar vacío"), ("T" * 101, None)],
+)
+async def test_lowercase_name_has_the_same_validation(
+    api_client: httpx.AsyncClient, session_factory: Sessions, value: str, message: str | None
+) -> None:
+    response = await api_client.post(URL, json=with_lowercase_id(value))
+
+    assert response.status_code == 422
+    (error,) = response.json()["detail"]
+    # El error apunta al nombre que llegó.
+    assert error["loc"] == ["body", "_request", "identifierId"]
+    if message is not None:
+        assert error["msg"] == message
+    assert await count(session_factory, Consent) == 0
+
+
 # --- API Key (401) y bypass ---
 
 

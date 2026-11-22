@@ -13,6 +13,8 @@ SECRETS = {
     "TWILIO_AUTH_TOKEN",
     "KIZUNA_CALLBACK_AUTH_VALUE",
     "KIZUNA_OAUTH_CLIENT_SECRET",
+    # Contraseña del Token API de KIZUNA (INTEGRACION_KIZUNA_CONSENT_RESPONSE.spec.md, sección 4).
+    "KIZUNA_OAUTH_PASSWORD",
     "SMTP_PASSWORD",
 }
 
@@ -43,9 +45,19 @@ def test_template_production_defaults() -> None:
     assert env["TWILIO_SIGNATURE_VALIDATION_ENABLED"] == "true"
     # M7, paso 5: apagado hasta tener el endpoint real de KIZUNA.
     assert env["KIZUNA_CALLBACK_ENABLED"] == "false"
-    # INTEGRACION_KIZUNA_OAUTH2.spec.md: en Producción el callback usa OAuth 2.0 (Entra ID de KIZUNA).
+    # INTEGRACION_KIZUNA_CONSENT_RESPONSE.spec.md, sección 4: Token API de KIZUNA (password grant), sin client_id ni
+    # scope, y el Consent Response API. El repo lleva marcadores (<KIZUNA_BASE_URL>, <usuario>); la copia local de
+    # Cloud Shell, los valores reales: estas comprobaciones valen para las dos (guía de Producción, 7.1).
     assert env["KIZUNA_CALLBACK_AUTH_MODE"] == "oauth2"
     assert env["KIZUNA_CALLBACK_AUTH_HEADER"] == ""
+    assert env["KIZUNA_OAUTH_GRANT_TYPE"] == "password"
+    assert env["KIZUNA_OAUTH_TOKEN_URL"].endswith("/token")
+    assert env["KIZUNA_CALLBACK_URL"].endswith("/api/consent/consent-response")
+    base = env["KIZUNA_OAUTH_TOKEN_URL"].removesuffix("/token")
+    assert env["KIZUNA_CALLBACK_URL"] == f"{base}/api/consent/consent-response"
+    assert (env["KIZUNA_OAUTH_CLIENT_ID"], env["KIZUNA_OAUTH_SCOPE"]) == ("", "")
+    # Lectura acordada con KIZUNA (3.5, propuesta).
+    assert env["KIZUNA_CALLBACK_TIMEOUT_SECONDS"] == "60"
     # BackOffice: con APP_ENV=production la cookie de sesión debe ser Secure (si no, la app no arranca).
     assert env["BACKOFFICE_SESSION_COOKIE_SECURE"] == "true"
     # Apagado hasta que exista el secreto SMTP_PASSWORD (sección 10.3, paso 5).

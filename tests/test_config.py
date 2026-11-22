@@ -45,7 +45,9 @@ def test_defaults_from_section_9() -> None:
     assert settings.twilio_signature_validation_enabled is True
     assert settings.phone_country_prefix == "51"
     assert settings.kizuna_callback_enabled is False
-    assert settings.kizuna_callback_url == "http://kizuna-mock:8081/kizuna/consent-result"
+    # INTEGRACION_KIZUNA_CONSENT_RESPONSE.spec.md, 3.7: la ruta del mock que imita a KIZUNA, con la API en el host.
+    assert settings.kizuna_callback_url == "http://localhost:8081/ymdp_api/api/consent/consent-response"
+    assert settings.kizuna_oauth_grant_type == "client_credentials"
     assert settings.kizuna_callback_max_retries == 3
     assert settings.kizuna_callback_backoff_seconds == [5, 30, 120]
     assert settings.kizuna_callback_timeout_seconds == 10

@@ -516,15 +516,15 @@ async def test_acceptance_creates_a_pending_notification_and_dispatches_it(
     assert notification.status == NotificationStatus.PENDIENTE
     assert notification.attempts == 0
     assert notification.target_url == "http://kizuna-mock:8081/kizuna/consent-result"
-    # Contrato de KIZUNA: consentDateTime con la hora de Lima.
+    # Contrato v2 del Consent Response API de KIZUNA: consentDateTime con la hora de Lima.
     assert notification.payload == {
-        "IdentifierId": "TRX-1",
+        "identifierId": "TRX-1",
         "customerId": "12345678",
         "dealerCode": "DEALER-001",
         "consentDateTime": consent.responded_at.astimezone(LIMA).isoformat(timespec="seconds"),
         "personalDataConsent": True,
         "marketingConsentYMDP": False,
-        "marketingConsentDEALER": True,
+        "marketingConsentDealer": True,
     }
     assert notification.payload["consentDateTime"].endswith("-05:00")
     # Se dispara después del commit con el ID de la notificación.
@@ -543,7 +543,7 @@ async def test_rejection_notification_has_marketing_false(
     assert (
         notification.payload["personalDataConsent"],
         notification.payload["marketingConsentYMDP"],
-        notification.payload["marketingConsentDEALER"],
+        notification.payload["marketingConsentDealer"],
     ) == (False, False, False)
     # El payload no lleva nombre, teléfono ni correo.
     assert not {"customerName", "customerPhone", "customerEmail"} & notification.payload.keys()
@@ -615,7 +615,7 @@ async def test_acceptance_is_copied_to_pending_linked_copies(
     # Una notificación por cada ID de transacción, cada una con su propio transaction_id.
     notifications = await all_rows(session_factory, KizunaNotification)
     assert sorted(n.transaction_id for n in notifications) == ["TRX-1", "TRX-2", "TRX-3"]
-    assert all(n.payload["IdentifierId"] == n.transaction_id for n in notifications)
+    assert all(n.payload["identifierId"] == n.transaction_id for n in notifications)
     assert all(n.payload["personalDataConsent"] is True for n in notifications)
     assert sorted(dispatched[0]) == sorted(n.id for n in notifications)
 
@@ -742,7 +742,7 @@ async def test_null_or_missing_checks_are_stored_as_false(
         False,
     )
     (notification,) = await all_rows(session_factory, KizunaNotification)
-    assert (notification.payload["marketingConsentYMDP"], notification.payload["marketingConsentDEALER"]) == (
+    assert (notification.payload["marketingConsentYMDP"], notification.payload["marketingConsentDealer"]) == (
         False,
         False,
     )

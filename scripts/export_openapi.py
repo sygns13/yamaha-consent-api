@@ -37,6 +37,16 @@ CLOUD_RUN_RESPONSES = {
     ),
     "503": 'La API no pudo obtener las claves públicas de Google para validar el token; reintentar (`{"detail": "..."}`)',
 }
+# INTEGRACION_KIZUNA_CONSENT_RESPONSE.spec.md, 3.8: POST /api/v1/consents acepta el ID también como `identifierId`.
+# Pydantic publica en el esquema solo el primer nombre de AliasChoices, así que se documenta en la descripción. Va solo
+# en el documento de KIZUNA: el OpenAPI completo (snapshot del BackOffice) no cambia.
+REQUEST_SCHEMA = "ConsentRequestData"
+IDENTIFIER_ID_DESCRIPTION = (
+    "ID de la transacción de KIZUNA (1 a 100 caracteres; se guarda tal cual). También se acepta con el nombre "
+    "`identifierId`. Si llegan los dos en el mismo `_request`, deben tener el mismo valor (si no: 422 en "
+    '`IdentifierId`, "IdentifierId e identifierId no coinciden"). Las respuestas siempre usan `IdentifierId` y '
+    "`affectedIdentifierId`."
+)
 
 
 def openapi_document() -> dict[str, Any]:
@@ -68,7 +78,9 @@ def kizuna_openapi_document(server: str = DEFAULT_SERVER, audience: str = DEFAUL
         f"`{audience}` (no la URL). Se obtiene firmando un JWT con la clave de la cuenta de servicio y canjeándolo en "
         f"`POST {GOOGLE_TOKEN_URL}` (`grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`); las librerías de "
         "Google lo hacen solas. Vigencia: 3600 s. Cloud Run valida el token antes de que la petición llegue a la API, "
-        "y la API vuelve a verificarlo (firma, audiencia y cuenta de servicio). Usar el header `Authorization`."
+        "y la API vuelve a verificarlo (firma, audiencia y cuenta de servicio). Usar el header `Authorization`. "
+        "En `POST /api/v1/consents` el ID de la transacción se acepta como `IdentifierId` o `identifierId`; las "
+        "respuestas usan `IdentifierId`."
     )
     document["components"]["securitySchemes"] = {
         BEARER_SCHEME: {
@@ -82,6 +94,9 @@ def kizuna_openapi_document(server: str = DEFAULT_SERVER, audience: str = DEFAUL
         }
     }
     _keep_referenced_schemas(document)
+    document["components"]["schemas"][REQUEST_SCHEMA]["properties"]["IdentifierId"]["description"] = (
+        IDENTIFIER_ID_DESCRIPTION
+    )
     return document
 
 

@@ -6,6 +6,8 @@
   commit (BackgroundTasks): si KIZUNA no responde, la respuesta del cliente ya quedó registrada.
 - 1 intento + KIZUNA_CALLBACK_MAX_RETRIES reintentos, con KIZUNA_CALLBACK_BACKOFF_SECONDS de espera antes de cada
   reintento. Se reintenta ante error de red, timeout, 5xx y 429; cualquier otra respuesta que no sea 2xx → FALLIDO.
+  Un 2xx con Received=false también es FALLIDO. El `Status` de la respuesta de KIZUNA (Accepted, Superseded...) se
+  guarda en kizuna_status (INTEGRACION_KIZUNA_CONSENT_RESPONSE.spec.md, 3.3).
   Con KIZUNA_CALLBACK_AUTH_MODE=oauth2 lo mismo vale para el pedido de token (un 4xx del token → FALLIDO); un 401
   del callback renueva el token y reenvía una vez dentro del mismo intento (app/integrations/kizuna_client.py).
 - Con KIZUNA_CALLBACK_ENABLED=false no sale ninguna petición: la notificación queda PENDIENTE (sin reclamar).
@@ -33,7 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings, get_settings
 from app.db.session import get_session_factory
-from app.integrations.kizuna_client import KizunaClient, build_kizuna_payload
+from app.integrations.kizuna_client import KizunaClient, build_kizuna_payload, is_known_success_status
 from app.integrations.kizuna_oauth import KizunaTokenProvider
 from app.models import Consent, KizunaNotification, NotificationStatus
 
@@ -210,18 +212,27 @@ class KizunaNotifier:
                 notification.claimed_at = now
                 notification.last_http_status = result.http_status
                 notification.last_error = result.error
+                # El Status de la última respuesta que lo trajo: una respuesta sin Status no borra el anterior.
+                if result.kizuna_status is not None:
+                    notification.kizuna_status = result.kizuna_status
                 attempt_extra = {
                     **log_extra,
                     "attempt": notification.attempts,
                     "max_attempts": max_attempts,
                     "http_status": result.http_status,
                 }
+                # Solo el Status: nunca el Message ni el cuerpo (podrían traer datos).
+                if result.kizuna_status is not None:
+                    attempt_extra["kizuna_status"] = result.kizuna_status
 
                 if result.ok:
                     notification.status = NotificationStatus.ENVIADO
                     notification.sent_at = now
                     await session.commit()
+                    # Superseded también es ENVIADO: KIZUNA lo guardó, pero hay una solicitud más nueva para la unidad.
                     logger.info("Respuesta enviada a KIZUNA", extra=attempt_extra)
+                    if not is_known_success_status(result.kizuna_status):
+                        logger.warning("Respuesta de KIZUNA sin Status conocido", extra=attempt_extra)
                     return notification.status
 
                 if not result.retryable or notification.attempts >= max_attempts:

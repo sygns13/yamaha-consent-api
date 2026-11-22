@@ -1,8 +1,9 @@
 """Criterio B1.1: migraciones del BackOffice en una base vacía temporal (no toca la base de desarrollo ni la de tests).
 
-`alembic upgrade head` crea 18 tablas + alembic_version; `alembic downgrade b7c2d9e41f60` deja las 7 tablas de v1.4
-con sus datos intactos (aunque haya datos del BackOffice, incluidos dealers); `alembic downgrade base` deja solo
-alembic_version. La base `<DATABASE_URL>_bo_migrations` se crea al empezar y se elimina al terminar.
+`alembic upgrade b6b72cd353a6` (última migración del BackOffice) crea 18 tablas + alembic_version; `alembic downgrade
+b7c2d9e41f60` deja las 7 tablas de v1.4 con sus datos intactos (aunque haya datos del BackOffice, incluidos dealers);
+`alembic downgrade base` deja solo alembic_version. Las migraciones posteriores (p. ej. b5a099c1a2b8, que cambia
+kizuna_notifications) tienen su propio test (tests/test_kizuna_consent_response_migration.py). La base `<DATABASE_URL>_bo_migrations` se crea al empezar y se elimina al terminar.
 """
 
 import asyncio
@@ -14,7 +15,7 @@ from pathlib import Path
 import asyncpg
 import pytest
 from alembic.config import Config
-from sqlalchemy import make_url, pool
+from sqlalchemy import insert, make_url, pool
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from alembic import command
@@ -34,6 +35,7 @@ from app.models import (
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DB_SUFFIX = "_bo_migrations"
 V14_HEAD = "b7c2d9e41f60"
+BACKOFFICE_HEAD = "b6b72cd353a6"
 V14_TABLES = {
     "consents",
     "consent_requests",
@@ -87,11 +89,15 @@ def empty_database_url() -> Iterator[str]:
         asyncio.run(_recreate(admin_dsn, name, create=False))
 
 
-def _alembic(url: str, action: str, revision: str) -> None:
+def _config_for(url: str) -> Config:
     config = Config(str(PROJECT_ROOT / "alembic.ini"))
     config.attributes["database_url"] = url
     config.attributes["configure_logger"] = False
-    getattr(command, action)(config, revision)
+    return config
+
+
+def _alembic(url: str, action: str, revision: str) -> None:
+    getattr(command, action)(_config_for(url), revision)
 
 
 async def _fetch(url: str, query: str) -> list[asyncpg.Record]:
@@ -187,12 +193,15 @@ async def _insert_v14_data(url: str) -> None:
                         status=WhatsappStatus.READ,
                         raw_payload={"MessageStatus": "read"},
                     ),
-                    KizunaNotification(
-                        transaction_id="TRX-B1-1",
-                        payload={"IdentifierId": "TRX-B1-1"},
-                        target_url="http://kizuna-mock:8081/kizuna/consent-result",
-                    ),
                 ]
+            )
+            # Core en lugar del ORM: el modelo actual tiene columnas posteriores a v1.4 (kizuna_status).
+            await session.execute(
+                insert(KizunaNotification.__table__).values(
+                    transaction_id="TRX-B1-1",
+                    payload={"IdentifierId": "TRX-B1-1"},
+                    target_url="http://kizuna-mock:8081/kizuna/consent-result",
+                )
             )
     finally:
         await engine.dispose()
@@ -237,8 +246,8 @@ def test_backoffice_migrations_upgrade_and_downgrade(empty_database_url: str) ->
     before = _snapshot(url)
     assert all(len(rows) == 1 for rows in before.values())
 
-    # upgrade head: 18 tablas + alembic_version, con semillas y Ubigeo.
-    _alembic(url, "upgrade", "head")
+    # upgrade hasta el BackOffice: 18 tablas + alembic_version, con semillas y Ubigeo.
+    _alembic(url, "upgrade", BACKOFFICE_HEAD)
     tables = _tables(url)
     assert tables == V14_TABLES | BACKOFFICE_TABLES | {"alembic_version"}
     assert len(tables - {"alembic_version"}) == 18
@@ -269,7 +278,7 @@ def test_backoffice_migrations_upgrade_and_downgrade(empty_database_url: str) ->
 def test_seed_downgrade_alone_empties_ubigeo_and_dealers(empty_database_url: str) -> None:
     # Decisión del 15/11/2026: el downgrade de ubigeo_inei_seed usa TRUNCATE ... CASCADE (vacía también dealers).
     url = empty_database_url
-    _alembic(url, "upgrade", "head")
+    _alembic(url, "upgrade", BACKOFFICE_HEAD)
     asyncio.run(_insert_backoffice_data(url))
 
     _alembic(url, "downgrade", "-1")
@@ -279,6 +288,6 @@ def test_seed_downgrade_alone_empties_ubigeo_and_dealers(empty_database_url: str
     assert _scalar(url, "SELECT count(*) FROM users") == 1
     assert _scalar(url, "SELECT count(*) FROM audit_logs") == 1
 
-    # Volver a subir recarga el catálogo.
+    # Volver a subir (hasta la head) recarga el catálogo.
     _alembic(url, "upgrade", "head")
     assert _scalar(url, "SELECT count(*) FROM ubigeo_districts") == 1892

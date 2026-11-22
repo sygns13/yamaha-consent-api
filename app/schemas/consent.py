@@ -10,13 +10,18 @@ from typing import Annotated, Any, Literal
 
 from pydantic import (
     AfterValidator,
+    AliasChoices,
     BaseModel,
     BeforeValidator,
     ConfigDict,
     Field,
+    ModelWrapValidatorHandler,
     StringConstraints,
+    ValidationError,
     field_serializer,
+    model_validator,
 )
+from pydantic_core import InitErrorDetails, PydanticCustomError
 
 from app.core.config import get_settings
 from app.models.consent import Consent
@@ -42,6 +47,11 @@ from app.utils.validation import (
 logger = logging.getLogger(__name__)
 
 TRANSACTION_ID_MAX_LENGTH = 100
+# Nombres aceptados para el ID en la entrada: el del contrato v1.4 (Documento_kizuna) y el del correo de KIZUNA del
+# 02/11/2026 (INTEGRACION_KIZUNA_CONSENT_RESPONSE.spec.md, 3.8). Las respuestas siguen con IdentifierId.
+TRANSACTION_ID_ALIAS = "IdentifierId"
+TRANSACTION_ID_ALTERNATIVE_ALIAS = "identifierId"
+TRANSACTION_ID_MISMATCH = "IdentifierId e identifierId no coinciden"
 
 # Entrada y salida con los nombres de KIZUNA (alias); en Python también se aceptan los nombres de los campos.
 KIZUNA_MODEL_CONFIG = ConfigDict(validate_by_name=True, validate_by_alias=True, serialize_by_alias=True)
@@ -104,7 +114,11 @@ class ConsentRequestData(BaseModel):
 
     model_config = KIZUNA_MODEL_CONFIG
 
-    transaction_id: TransactionId = Field(alias="IdentifierId")
+    # Se acepta como IdentifierId o identifierId (3.8); con los dos, deben coincidir (_same_transaction_id).
+    transaction_id: TransactionId = Field(
+        alias=TRANSACTION_ID_ALIAS,
+        validation_alias=AliasChoices(TRANSACTION_ID_ALIAS, TRANSACTION_ID_ALTERNATIVE_ALIAS),
+    )
     customer_id: CustomerId = Field(alias="customerId")
     full_name: FullName = Field(alias="customerName")
     phone: Phone = Field(alias="customerPhone")
@@ -117,6 +131,34 @@ class ConsentRequestData(BaseModel):
     requested_at: RequestDateTime = Field(default=None, alias="requestDateTime")
     # Campo libre para futuras integraciones (hoy sin campos definidos).
     additional_info: dict[str, Any] | None = Field(default=None, alias="additionalInfo")
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _same_transaction_id(
+        cls, data: Any, handler: ModelWrapValidatorHandler["ConsentRequestData"]
+    ) -> "ConsentRequestData":
+        """IdentifierId e identifierId en el mismo _request: con el mismo valor se acepta; si no, 422 en IdentifierId."""
+        if (
+            isinstance(data, dict)
+            and TRANSACTION_ID_ALIAS in data
+            and TRANSACTION_ID_ALTERNATIVE_ALIAS in data
+            and data[TRANSACTION_ID_ALIAS] != data[TRANSACTION_ID_ALTERNATIVE_ALIAS]
+        ):
+            # ValidationError (no ValueError) para que el error quede en el campo y no en todo el _request. El
+            # ctx "error" lleva el texto en español que usa la respuesta 422 (app/core/validation_errors.py).
+            raise ValidationError.from_exception_data(
+                cls.__name__,
+                [
+                    InitErrorDetails(
+                        type=PydanticCustomError(
+                            "value_error", TRANSACTION_ID_MISMATCH, {"error": TRANSACTION_ID_MISMATCH}
+                        ),
+                        loc=(TRANSACTION_ID_ALIAS,),
+                        input=None,
+                    )
+                ],
+            )
+        return handler(data)
 
 
 class ConsentCreateRequest(BaseModel):

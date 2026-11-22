@@ -2,7 +2,7 @@
   "info": {
     "_postman_id": "6f1c2a7e-3b9d-4c55-9a0e-2d8f5b7c1e40",
     "name": "Yamaha Consent API",
-    "description": "Endpoints del backend de conformidades (yamaha-consent-api) y del mock de KIZUNA.\n\n**Variables de la colección**\n- `base_url`: URL del backend (local: `http://localhost:8000`).\n- `api_key`: valor de `API_KEY` del `.env`. Se envía en `X-API-Key` en los endpoints de KIZUNA. Con `API_KEY_ENABLED=false` se ignora.\n- `token`: token del enlace de la landing. Viaja solo en el WhatsApp y nunca se guarda ni se loguea; en local se obtiene con `uv run python -m scripts.issue_local_link {{transaction_id}}` (imprime `token=...`).\n- `transaction_id`: el `IdentifierId`; lo completa `Registrar cliente` con el ID que creó.\n- `customer_id` y `dealer_code`: `customerId` y `dealerCode` del cliente de prueba.\n- `kizuna_mock_url`: mock de KIZUNA de docker compose (`http://localhost:8081`).\n- `kizuna_mock_token`: Bearer del mock; lo completa `Mock KIZUNA / Pedir token (OAuth2)`.\n- `kizuna_api_url` y `kizuna_id_token`: carpeta `KIZUNA vía Cloud Run IAM` (Producción; ver su descripción).\n- `twilio_auth_token` y `message_sid`: solo para el webhook de Twilio (ver su carpeta).\n- `backoffice_base_url` y las variables `bo_*`, `user_*`, `dealer_*` y `reset_token`: carpeta `BackOffice` (ver su descripción).\n\n**Flujo local**\n1. `docker compose up -d` y `uv run uvicorn app.main:app --reload --port 8000`.\n2. KIZUNA → `Registrar cliente` (201).\n3. En una terminal: `uv run python -m scripts.issue_local_link <transaction_id>` y copiar el token en la variable `token`.\n4. Landing → `Validar enlace` y `Enviar respuestas`.\n5. Con `KIZUNA_CALLBACK_ENABLED=true`, el callback llega al mock: `Mock KIZUNA / Payloads recibidos`.",
+    "description": "Endpoints del backend de conformidades (yamaha-consent-api) y del mock de KIZUNA.\n\n**Variables de la colección**\n- `base_url`: URL del backend (local: `http://localhost:8000`).\n- `api_key`: valor de `API_KEY` del `.env`. Se envía en `X-API-Key` en los endpoints de KIZUNA. Con `API_KEY_ENABLED=false` se ignora.\n- `token`: token del enlace de la landing. Viaja solo en el WhatsApp y nunca se guarda ni se loguea; en local se obtiene con `uv run python -m scripts.issue_local_link {{transaction_id}}` (imprime `token=...`).\n- `transaction_id`: el `IdentifierId`; lo completa `Registrar cliente` con el ID que creó.\n- `customer_id` y `dealer_code`: `customerId` y `dealerCode` del cliente de prueba.\n- `kizuna_mock_url`: mock de KIZUNA de docker compose (`http://localhost:8081`).\n- `kizuna_mock_token`: Bearer del mock; lo completa `Mock KIZUNA / Pedir token (OAuth2)`.\n- `kizuna_base_url`, `kizuna_username`, `kizuna_password` y `kizuna_access_token`: carpeta `KIZUNA salida (Token + Consent Response)` (ver su descripción).\n- `kizuna_api_url` y `kizuna_id_token`: carpeta `KIZUNA vía Cloud Run IAM` (Producción; ver su descripción).\n- `twilio_auth_token` y `message_sid`: solo para el webhook de Twilio (ver su carpeta).\n- `backoffice_base_url` y las variables `bo_*`, `user_*`, `dealer_*` y `reset_token`: carpeta `BackOffice` (ver su descripción).\n\n**Flujo local**\n1. `docker compose up -d` y `uv run uvicorn app.main:app --reload --port 8000`.\n2. KIZUNA → `Registrar cliente` (201).\n3. En una terminal: `uv run python -m scripts.issue_local_link <transaction_id>` y copiar el token en la variable `token`.\n4. Landing → `Validar enlace` y `Enviar respuestas`.\n5. Con `KIZUNA_CALLBACK_ENABLED=true`, el callback llega al mock: `Mock KIZUNA / Payloads recibidos`.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "auth": {
@@ -22,6 +22,10 @@
     { "key": "dealer_code", "value": "DEALER-001", "type": "string" },
     { "key": "kizuna_mock_url", "value": "http://localhost:8081", "type": "string" },
     { "key": "kizuna_mock_token", "value": "", "type": "string" },
+    { "key": "kizuna_base_url", "value": "http://localhost:8081/ymdp_api", "type": "string" },
+    { "key": "kizuna_username", "value": "", "type": "string" },
+    { "key": "kizuna_password", "value": "", "type": "string" },
+    { "key": "kizuna_access_token", "value": "", "type": "string" },
     { "key": "kizuna_api_url", "value": "https://<URL_CONSENT_API_KIZUNA>", "type": "string" },
     { "key": "kizuna_id_token", "value": "", "type": "string" },
     { "key": "twilio_auth_token", "value": "", "type": "string" },
@@ -95,7 +99,7 @@
               "options": { "raw": { "language": "json" } }
             },
             "url": { "raw": "{{base_url}}/api/v1/consents", "host": ["{{base_url}}"], "path": ["api", "v1", "consents"] },
-            "description": "Contrato de KIZUNA: los datos van dentro de `_request`. Genera un `IdentifierId` nuevo en cada envío (`TRX-<timestamp>`) y lo guarda en la variable `transaction_id`. `customerEmail`, `dealerName`, `requestDateTime` (cualquier offset; sin él, la hora del sistema) y `additionalInfo` son opcionales; un correo inválido se guarda como null sin rechazar.\n\n- Sin registro activo del customerId + dealerCode → `201 CREATED`: registro, enlace y WhatsApp (RN-03, RN-05).\n- Con registro activo → `200 UPDATED` (RN-04): se actualizan los datos del cliente, `affectedIdentifierId` es el registro principal y el ID nuevo queda como copia vinculada. Sin WhatsApp."
+            "description": "Contrato de KIZUNA: los datos van dentro de `_request`. Genera un `IdentifierId` nuevo en cada envío (`TRX-<timestamp>`) y lo guarda en la variable `transaction_id`. `customerEmail`, `dealerName`, `requestDateTime` (cualquier offset; sin él, la hora del sistema) y `additionalInfo` son opcionales; un correo inválido se guarda como null sin rechazar.\n\n- Sin registro activo del customerId + dealerCode → `201 CREATED`: registro, enlace y WhatsApp (RN-03, RN-05).\n- Con registro activo → `200 UPDATED` (RN-04): se actualizan los datos del cliente, `affectedIdentifierId` es el registro principal y el ID nuevo queda como copia vinculada. Sin WhatsApp.\n\nEl ID también se acepta como `identifierId` (si llegan los dos, deben coincidir; si no, `422`); las respuestas siempre usan `IdentifierId`."
           }
         },
         {
@@ -201,7 +205,7 @@
               "options": { "raw": { "language": "json" } }
             },
             "url": { "raw": "{{kizuna_api_url}}/api/v1/consents", "host": ["{{kizuna_api_url}}"], "path": ["api", "v1", "consents"] },
-            "description": "Mismo contrato que `KIZUNA (API Key) / Registrar cliente`, con el ID token de Google en lugar de la API Key."
+            "description": "Mismo contrato que `KIZUNA (API Key) / Registrar cliente`, con el ID token de Google en lugar de la API Key. El ID también se acepta como `identifierId` (si llegan los dos, deben coincidir; si no, `422`); las respuestas siempre usan `IdentifierId`."
           }
         },
         {
@@ -384,7 +388,7 @@
     },
     {
       "name": "Mock KIZUNA (solo local)",
-      "description": "Mock de KIZUNA de docker compose. No se despliega en Producción. `MOCK_FAIL_TIMES=N` responde 500 las primeras N veces; `MOCK_RESPONSE_DELAY_SECONDS` simula un timeout.\n\n**OAuth 2.0** (INTEGRACION_KIZUNA_OAUTH2.spec.md, sección 6): `Pedir token (OAuth2)` imita al Entra ID de KIZUNA (client credentials, `mock-client` / `mock-secret`). Con `MOCK_REQUIRE_AUTH=true` el callback exige ese Bearer. Para que la API lo use: `KIZUNA_CALLBACK_AUTH_MODE=oauth2` y las variables `KIZUNA_OAUTH_*` del `.env.example`.",
+      "description": "Mock de KIZUNA de docker compose. No se despliega en Producción. `MOCK_FAIL_TIMES=N` responde 500 las primeras N veces; `MOCK_RESPONSE_DELAY_SECONDS` simula un timeout.\n\n**Rutas de KIZUNA** (INTEGRACION_KIZUNA_CONSENT_RESPONSE.spec.md, 3.7): `/ymdp_api/token` (password grant, `mock-user` / `mock-password`) y `/ymdp_api/api/consent/consent-response` (`MOCK_CONSENT_STATUS` fuerza `Accepted`, `Superseded`, `Mismatch`, `NotFound` o `Error`). Se prueban con la carpeta `KIZUNA salida (Token + Consent Response)` dejando `kizuna_base_url` en el mock.\n\n**OAuth 2.0** (INTEGRACION_KIZUNA_OAUTH2.spec.md, sección 6): `Pedir token (OAuth2)` imita al Entra ID de KIZUNA (client credentials, `mock-client` / `mock-secret`). Con `MOCK_REQUIRE_AUTH=true` el callback exige ese Bearer. Para que la API lo use: `KIZUNA_CALLBACK_AUTH_MODE=oauth2` y las variables `KIZUNA_OAUTH_*` del `.env.example`.",
       "auth": { "type": "noauth" },
       "item": [
         {
@@ -396,7 +400,7 @@
               "host": ["{{kizuna_mock_url}}"],
               "path": ["kizuna", "received"]
             },
-            "description": "`{\"total_requests\", \"token_requests\", \"received\": [{\"received_at\", \"authenticated\", \"payload\"}]}`. `total_requests` incluye los fallos simulados; `authenticated` indica si el callback llegó con un Bearer vigente del mock."
+            "description": "`{\"total_requests\", \"token_requests\", \"received\": [{\"received_at\", \"authenticated\", \"kizuna_status\", \"payload\"}]}`. `received` lista solo lo que el mock aceptó (`Accepted` o `Superseded`); `total_requests` incluye los fallos simulados; `authenticated` indica si el callback llegó con un Bearer vigente del mock; `token_requests` cuenta los pedidos a los dos endpoints de token."
           }
         },
         {
@@ -468,7 +472,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"IdentifierId\": \"{{transaction_id}}\",\n  \"customerId\": \"{{customer_id}}\",\n  \"dealerCode\": \"{{dealer_code}}\",\n  \"consentDateTime\": \"2026-11-02T13:35:00-05:00\",\n  \"personalDataConsent\": true,\n  \"marketingConsentYMDP\": false,\n  \"marketingConsentDEALER\": false\n}",
+              "raw": "{\n  \"identifierId\": \"{{transaction_id}}\",\n  \"customerId\": \"{{customer_id}}\",\n  \"dealerCode\": \"{{dealer_code}}\",\n  \"consentDateTime\": \"2026-11-02T13:35:00-05:00\",\n  \"personalDataConsent\": true,\n  \"marketingConsentYMDP\": false,\n  \"marketingConsentDealer\": false\n}",
               "options": { "raw": { "language": "json" } }
             },
             "url": {
@@ -476,8 +480,161 @@
               "host": ["{{kizuna_mock_url}}"],
               "path": ["kizuna", "consent-result"]
             },
-            "description": "Payload del contrato de KIZUNA (M5). Lleva el Bearer de `Pedir token (OAuth2)`, como la API en modo `oauth2`. `200 {\"received\": true}`; estructura inválida → `422`; sin Bearer vigente y con `MOCK_REQUIRE_AUTH=true` → `401`."
+            "description": "Ruta antigua del mock (alias de `/ymdp_api/api/consent/consent-response`, mismo contrato v2). Lleva el Bearer de `Pedir token (OAuth2)`, como la API en modo `oauth2` con `client_credentials`. Responde con el cuerpo de KIZUNA (`200 {\"IdentifierId\", \"Received\": true, \"Status\": \"Accepted\", \"Message\"}`); estructura inválida → `400 Invalid`; sin Bearer vigente y con `MOCK_REQUIRE_AUTH=true` → `401`."
           }
+        }
+      ]
+    },
+    {
+      "name": "KIZUNA salida (Token + Consent Response)",
+      "description": "Salida hacia KIZUNA (INTEGRACION_KIZUNA_CONSENT_RESPONSE.spec.md, 3.9): el Token API de KIZUNA (OAuth 2.0 password grant) y su Consent Response API, que la API llama en cada callback.\n\n- `kizuna_base_url`: por defecto el mock de docker compose (`http://localhost:8081/ymdp_api`; usuario `mock-user`, contraseña `mock-password`). Para verificar KIZUNA UAT, la base de UAT que entregó KIZUNA.\n- `kizuna_username` / `kizuna_password`: credenciales del Token API. Escríbelas solo en el *Current value* (no en *Initial value*: no se exportan ni se comparten). Nunca las pegues en chats, tickets ni archivos.\n- `kizuna_access_token`: lo guarda `Token (password grant)`; dura 3600 s.\n\nEl Consent Response API recibe un resultado por llamada, con el cuerpo plano (sin `_request`). Respuestas: `200 Accepted`, `200 Superseded`, `400 Invalid`, `400 Mismatch`, `404 NotFound`, `500 Error` (ejemplos guardados en el request).",
+      "auth": { "type": "noauth" },
+      "item": [
+        {
+          "name": "Token (password grant)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));",
+                  "if (pm.response.code === 200) {",
+                  "  pm.collectionVariables.set('kizuna_access_token', pm.response.json().access_token);",
+                  "  pm.test('token_type bearer', () => pm.expect(pm.response.json().token_type.toLowerCase()).to.eql('bearer'));",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/x-www-form-urlencoded" }],
+            "body": {
+              "mode": "urlencoded",
+              "urlencoded": [
+                { "key": "grant_type", "value": "password" },
+                { "key": "username", "value": "{{kizuna_username}}" },
+                { "key": "password", "value": "{{kizuna_password}}" }
+              ]
+            },
+            "url": { "raw": "{{kizuna_base_url}}/token", "host": ["{{kizuna_base_url}}"], "path": ["token"] },
+            "description": "`application/x-www-form-urlencoded` con `grant_type=password`, `username` y `password` (sin `client_id`, `client_secret` ni `scope`). `200 {\"access_token\", \"token_type\": \"bearer\", \"expires_in\": 3600}`; credenciales incorrectas → `400 {\"error\": \"invalid_grant\", \"error_description\": \"Invalid credentials\"}`. Guarda el token en `kizuna_access_token` (nunca lo muestra en la consola)."
+          }
+        },
+        {
+          "name": "Consent Response",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Respuesta con Status', () => pm.expect(pm.response.json()).to.have.property('Status'));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Authorization", "value": "Bearer {{kizuna_access_token}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"identifierId\": \"100002001\",\n  \"customerId\": \"76299887\",\n  \"dealerCode\": \"CL0001\",\n  \"consentDateTime\": \"2026-11-02T13:35:00-05:00\",\n  \"personalDataConsent\": true,\n  \"marketingConsentYMDP\": false,\n  \"marketingConsentDealer\": false\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": { "raw": "{{kizuna_base_url}}/api/consent/consent-response", "host": ["{{kizuna_base_url}}"], "path": ["api", "consent", "consent-response"] },
+            "description": "Payload v2 de ejemplo (el que arma `build_kizuna_payload()`), con el Bearer de `Token (password grant)`. En UAT, el `identifierId` debe ser uno que KIZUNA haya enviado a nuestra API (si no, `404 NotFound`) y `customerId` y `dealerCode` deben coincidir con esa solicitud (si no, `400 Mismatch`). Con el mock, `MOCK_CONSENT_STATUS` fuerza la respuesta."
+          },
+          "response": [
+            {
+              "name": "200 Accepted",
+              "originalRequest": {
+                "method": "POST",
+                "header": [{ "key": "Content-Type", "value": "application/json" }],
+                "body": { "mode": "raw", "raw": "{\n  \"identifierId\": \"100002001\",\n  \"customerId\": \"76299887\",\n  \"dealerCode\": \"CL0001\",\n  \"consentDateTime\": \"2026-11-02T13:35:00-05:00\",\n  \"personalDataConsent\": true,\n  \"marketingConsentYMDP\": false,\n  \"marketingConsentDealer\": false\n}", "options": { "raw": { "language": "json" } } },
+                "url": { "raw": "{{kizuna_base_url}}/api/consent/consent-response", "host": ["{{kizuna_base_url}}"], "path": ["api", "consent", "consent-response"] }
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [{ "key": "Content-Type", "value": "application/json" }],
+              "body": "{\"IdentifierId\": \"100002001\", \"Received\": true, \"Status\": \"Accepted\", \"Message\": \"Consent response applied.\"}"
+            },
+            {
+              "name": "200 Superseded",
+              "originalRequest": {
+                "method": "POST",
+                "header": [{ "key": "Content-Type", "value": "application/json" }],
+                "body": { "mode": "raw", "raw": "{\n  \"identifierId\": \"100002001\",\n  \"customerId\": \"76299887\",\n  \"dealerCode\": \"CL0001\",\n  \"consentDateTime\": \"2026-11-02T13:35:00-05:00\",\n  \"personalDataConsent\": true,\n  \"marketingConsentYMDP\": false,\n  \"marketingConsentDealer\": false\n}", "options": { "raw": { "language": "json" } } },
+                "url": { "raw": "{{kizuna_base_url}}/api/consent/consent-response", "host": ["{{kizuna_base_url}}"], "path": ["api", "consent", "consent-response"] }
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [{ "key": "Content-Type", "value": "application/json" }],
+              "body": "{\"IdentifierId\": \"100002001\", \"Received\": true, \"Status\": \"Superseded\", \"Message\": \"Consent response stored; a newer consent request exists for this unit.\"}"
+            },
+            {
+              "name": "400 Invalid",
+              "originalRequest": {
+                "method": "POST",
+                "header": [{ "key": "Content-Type", "value": "application/json" }],
+                "body": { "mode": "raw", "raw": "{\n  \"identifierId\": \"100002001\",\n  \"customerId\": \"76299887\",\n  \"dealerCode\": \"CL0001\",\n  \"consentDateTime\": \"2026-11-02T13:35:00-05:00\",\n  \"personalDataConsent\": true,\n  \"marketingConsentYMDP\": false,\n  \"marketingConsentDealer\": false\n}", "options": { "raw": { "language": "json" } } },
+                "url": { "raw": "{{kizuna_base_url}}/api/consent/consent-response", "host": ["{{kizuna_base_url}}"], "path": ["api", "consent", "consent-response"] }
+              },
+              "status": "Bad Request",
+              "code": 400,
+              "_postman_previewlanguage": "json",
+              "header": [{ "key": "Content-Type", "value": "application/json" }],
+              "body": "{\"IdentifierId\": null, \"Received\": false, \"Status\": \"Invalid\", \"Message\": \"IdentifierId is required.\"}"
+            },
+            {
+              "name": "400 Mismatch",
+              "originalRequest": {
+                "method": "POST",
+                "header": [{ "key": "Content-Type", "value": "application/json" }],
+                "body": { "mode": "raw", "raw": "{\n  \"identifierId\": \"100002001\",\n  \"customerId\": \"76299887\",\n  \"dealerCode\": \"CL0001\",\n  \"consentDateTime\": \"2026-11-02T13:35:00-05:00\",\n  \"personalDataConsent\": true,\n  \"marketingConsentYMDP\": false,\n  \"marketingConsentDealer\": false\n}", "options": { "raw": { "language": "json" } } },
+                "url": { "raw": "{{kizuna_base_url}}/api/consent/consent-response", "host": ["{{kizuna_base_url}}"], "path": ["api", "consent", "consent-response"] }
+              },
+              "status": "Bad Request",
+              "code": 400,
+              "_postman_previewlanguage": "json",
+              "header": [{ "key": "Content-Type", "value": "application/json" }],
+              "body": "{\"IdentifierId\": \"100002001\", \"Received\": false, \"Status\": \"Mismatch\", \"Message\": \"CustomerId / DealerCode do not match the consent request.\"}"
+            },
+            {
+              "name": "404 NotFound",
+              "originalRequest": {
+                "method": "POST",
+                "header": [{ "key": "Content-Type", "value": "application/json" }],
+                "body": { "mode": "raw", "raw": "{\n  \"identifierId\": \"100002001\",\n  \"customerId\": \"76299887\",\n  \"dealerCode\": \"CL0001\",\n  \"consentDateTime\": \"2026-11-02T13:35:00-05:00\",\n  \"personalDataConsent\": true,\n  \"marketingConsentYMDP\": false,\n  \"marketingConsentDealer\": false\n}", "options": { "raw": { "language": "json" } } },
+                "url": { "raw": "{{kizuna_base_url}}/api/consent/consent-response", "host": ["{{kizuna_base_url}}"], "path": ["api", "consent", "consent-response"] }
+              },
+              "status": "Not Found",
+              "code": 404,
+              "_postman_previewlanguage": "json",
+              "header": [{ "key": "Content-Type", "value": "application/json" }],
+              "body": "{\"IdentifierId\": \"100002001\", \"Received\": false, \"Status\": \"NotFound\", \"Message\": \"IdentifierId not found.\"}"
+            },
+            {
+              "name": "500 Error",
+              "originalRequest": {
+                "method": "POST",
+                "header": [{ "key": "Content-Type", "value": "application/json" }],
+                "body": { "mode": "raw", "raw": "{\n  \"identifierId\": \"100002001\",\n  \"customerId\": \"76299887\",\n  \"dealerCode\": \"CL0001\",\n  \"consentDateTime\": \"2026-11-02T13:35:00-05:00\",\n  \"personalDataConsent\": true,\n  \"marketingConsentYMDP\": false,\n  \"marketingConsentDealer\": false\n}", "options": { "raw": { "language": "json" } } },
+                "url": { "raw": "{{kizuna_base_url}}/api/consent/consent-response", "host": ["{{kizuna_base_url}}"], "path": ["api", "consent", "consent-response"] }
+              },
+              "status": "Internal Server Error",
+              "code": 500,
+              "_postman_previewlanguage": "json",
+              "header": [{ "key": "Content-Type", "value": "application/json" }],
+              "body": "{\"IdentifierId\": \"100002001\", \"Received\": false, \"Status\": \"Error\", \"Message\": \"Consent response could not be processed.\"}"
+            }
+          ]
         }
       ]
     },

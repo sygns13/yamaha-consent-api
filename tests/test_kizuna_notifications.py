@@ -36,7 +36,7 @@ from mocks.kizuna_mock import main as kizuna_mock
 from tests.conftest import RecordingWhatsAppSender
 from tests.db_helpers import Sessions, all_rows, count, get_consent
 
-CALLBACK_URL = "http://kizuna-mock:8081/kizuna/consent-result"
+CALLBACK_URL = "http://kizuna-mock:8081/ymdp_api/api/consent/consent-response"
 API_KEY_HEADER = {"X-API-Key": "test-api-key"}
 BODY: dict[str, Any] = {
     "IdentifierId": "TRX-1",
@@ -288,16 +288,17 @@ async def test_submit_sends_the_answer_to_kizuna(
     )
     assert sleeps == []
     consent = await get_consent(session_factory, "TRX-1")
-    # Contrato de KIZUNA; consentDateTime con la hora de Lima.
+    # Contrato v2 del Consent Response API de KIZUNA; consentDateTime con la hora de Lima.
     assert mock_state.received[0]["payload"] == {
-        "IdentifierId": "TRX-1",
+        "identifierId": "TRX-1",
         "customerId": "12345678",
         "dealerCode": "DEALER-001",
         "consentDateTime": consent.responded_at.astimezone(LIMA).isoformat(timespec="seconds"),
         "personalDataConsent": True,
         "marketingConsentYMDP": False,
-        "marketingConsentDEALER": True,
+        "marketingConsentDealer": True,
     }
+    assert notification.kizuna_status == "Accepted"
 
 
 async def test_rejection_reaches_kizuna_with_marketing_false(
@@ -312,7 +313,7 @@ async def test_rejection_reaches_kizuna_with_marketing_false(
     assert (
         payload["personalDataConsent"],
         payload["marketingConsentYMDP"],
-        payload["marketingConsentDEALER"],
+        payload["marketingConsentDealer"],
     ) == (
         False,
         False,
@@ -352,7 +353,7 @@ async def test_each_transaction_id_gets_its_own_callback(
     await register(api_client, whatsapp_sender, IdentifierId="TRX-3")
     await submit(api_client, token, ACCEPT)
 
-    received_ids = sorted(item["payload"]["IdentifierId"] for item in mock_state.received)
+    received_ids = sorted(item["payload"]["identifierId"] for item in mock_state.received)
     assert received_ids == ["TRX-1", "TRX-2", "TRX-3"]
     assert {item["payload"]["personalDataConsent"] for item in mock_state.received} == {True}
     stored = await notifications(session_factory)
@@ -401,11 +402,11 @@ async def test_copy_born_answered_is_notified_by_post_consents(
     stored = await notifications(session_factory)
     assert stored["TRX-2"].status == NotificationStatus.ENVIADO
     primary = await get_consent(session_factory, "TRX-1")
-    copy_payload = next(i["payload"] for i in mock_state.received if i["payload"]["IdentifierId"] == "TRX-2")
+    copy_payload = next(i["payload"] for i in mock_state.received if i["payload"]["identifierId"] == "TRX-2")
     assert (
         copy_payload["personalDataConsent"],
         copy_payload["marketingConsentYMDP"],
-        copy_payload["marketingConsentDEALER"],
+        copy_payload["marketingConsentDealer"],
     ) == (True, False, True)
     assert copy_payload["consentDateTime"] == primary.responded_at.astimezone(LIMA).isoformat(
         timespec="seconds"
@@ -812,7 +813,7 @@ async def test_reprocess_sends_everything_accumulated_while_disabled(
     assert {n.status for n in await all_rows(session_factory, KizunaNotification)} == {
         NotificationStatus.ENVIADO
     }
-    assert sorted(item["payload"]["IdentifierId"] for item in mock_state.received) == [
+    assert sorted(item["payload"]["identifierId"] for item in mock_state.received) == [
         "TRX-0",
         "TRX-1",
         "TRX-2",
@@ -840,7 +841,7 @@ async def test_reprocess_takes_expired_claims_and_skips_recent_ones(
     retaken = await get_notification(session_factory, abandoned)
     # Sigue contando sus intentos anteriores.
     assert (retaken.status, retaken.attempts) == (NotificationStatus.ENVIADO, 3)
-    assert [item["payload"]["IdentifierId"] for item in mock_state.received] == ["TRX-1"]
+    assert [item["payload"]["identifierId"] for item in mock_state.received] == ["TRX-1"]
 
 
 async def test_reprocess_respects_reprocess_after_minutes(
@@ -892,7 +893,7 @@ async def test_two_instances_reprocessing_at_once_send_each_notification_once(
 
     assert sum(claimed) == 8
     assert mock_state.total_requests == 8
-    assert sorted(item["payload"]["IdentifierId"] for item in mock_state.received) == [
+    assert sorted(item["payload"]["identifierId"] for item in mock_state.received) == [
         f"TRX-{i}" for i in range(8)
     ]
 
@@ -1020,13 +1021,13 @@ def test_payload_never_sends_null_checks_and_uses_lima_time() -> None:
         is_deleted=0,
     )
     assert build_kizuna_payload(consent, LIMA) == {
-        "IdentifierId": "100002001",
+        "identifierId": "100002001",
         "customerId": "76299887",
         "dealerCode": "CL0001",
         "consentDateTime": "2026-11-02T13:35:00-05:00",
         "personalDataConsent": True,
         "marketingConsentYMDP": False,
-        "marketingConsentDEALER": False,
+        "marketingConsentDealer": False,
     }
 
 
@@ -1045,7 +1046,7 @@ def test_payload_of_a_deleted_record_never_sends_marketing_true() -> None:
     assert (
         payload["personalDataConsent"],
         payload["marketingConsentYMDP"],
-        payload["marketingConsentDEALER"],
+        payload["marketingConsentDealer"],
     ) == (
         False,
         False,

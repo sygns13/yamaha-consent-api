@@ -7,7 +7,7 @@ commands. Read it first. This file only adds what is specific to this repo and t
 
 ## Sources of truth
 
-- `REQUERIMIENTOS_TECNICOS.md` (v1.6; copy of `../requerimientos/REQUERIMIENTOS_TECNICOS.md`): consents, KIZUNA,
+- `REQUERIMIENTOS_TECNICOS.md` (v1.8; copy of `../requerimientos/REQUERIMIENTOS_TECNICOS.md`): consents, KIZUNA,
   landing API, Twilio. The three copies (workspace, this repo, landing) must stay identical: edit the workspace one,
   `cp` it here and to the landing, then `cmp`.
 - `../requerimientos/BACKOFFICE_DEALERS.spec.md` (v1.6): the BackOffice (`/api/v1/backoffice/*`, new tables, CLI).
@@ -17,8 +17,14 @@ commands. Read it first. This file only adds what is specific to this repo and t
   Cloud Run IAM (Google ID token of the service account `kizuna-caller`). It replaces the Apigee inbound of the OAuth2
   spec (Apigee was dropped for cost). Progress: `../REPORTE_CRITERIOS_KIZUNA_CLOUD_RUN_IAM.md`. Branch
   `feat/kizuna-cloud-run-iam`; Apigee stays only in `feat/kizuna-oauth2` (`710ef07`).
-- `../requerimientos/INTEGRACION_KIZUNA_OAUTH2.spec.md` (v1.3): still the source for the **outbound** side (API →
-  KIZUNA, Entra ID; section 4, phase K4). Progress: `../REPORTE_CRITERIOS_KIZUNA_OAUTH2.md`.
+- `../requerimientos/INTEGRACION_KIZUNA_CONSENT_RESPONSE.spec.md` (v1.1, 21/11/2026): the **outbound** side (API →
+  KIZUNA). KIZUNA's own Token API (OAuth 2.0 **password** grant, `KIZUNA_OAUTH_GRANT_TYPE=password`) and its Consent
+  Response API (payload v2 `identifierId`/`marketingConsentDealer`, responses with `Status`, column
+  `kizuna_notifications.kizuna_status`); inbound also accepts `identifierId`. Phases R0 → R5 (R3–R5 only on the owner's
+  explicit request). Progress: `../REPORTE_CRITERIOS_KIZUNA_CONSENT_RESPONSE.md`.
+- `../requerimientos/INTEGRACION_KIZUNA_OAUTH2.spec.md` (v1.4): history only for the outbound side since 21/11/2026
+  (section 4 with Entra ID, K4). Its `client_credentials` grant stays in the code as an option. Progress:
+  `../REPORTE_CRITERIOS_KIZUNA_OAUTH2.md`.
 - Deploy: `README.md` "Despliegue manual en Google Cloud" (step 7 = BackOffice), `../GUIA_DESPLIEGUE_PRODUCCION_GCP.md`
   section 19 and `../GUIA_DESPLIEGUE_VPS_PRUEBAS.md` section 13. Since 17/11/2026 the test VPS runs `4214ea3` with head
   `b6b72cd353a6` and `REVOKE UPDATE, DELETE ON audit_logs FROM consent_app` applied.
@@ -216,6 +222,39 @@ commands. Read it first. This file only adds what is specific to this repo and t
   - Rebuild the container after changing it: `docker compose up -d --build kizuna-mock`.
 - Tests: `tests/test_kizuna_oauth.py` (mock as ASGI transport, plus `routed_transport` for odd token responses),
   `tests/test_kizuna_mock.py` (OAuth section) and `tests/test_e2e_local.py::test_accepted_with_oauth2`.
+## KIZUNA outbound: Token API + Consent Response API (`../requerimientos/INTEGRACION_KIZUNA_CONSENT_RESPONSE.spec.md`, R1)
+
+- `KIZUNA_OAUTH_GRANT_TYPE` (`client_credentials` default = K1 / `password` = KIZUNA's own Token API, `<base>/token`)
+  + `KIZUNA_OAUTH_USERNAME` + secret `KIZUNA_OAUTH_PASSWORD`. `kizuna_oauth.py::_token_request` builds the form: with
+  `password`, exactly `grant_type`, `username`, `password`; `client_id`/`client_secret` (post or Basic) and `scope`
+  only when configured (`client_id` without a secret = public client). The cache key adds grant + username (never the
+  password). `_redact` hides both the password and the client secret in `last_error`. Neither user nor password is
+  logged. `check_kizuna_settings` requires token URL + username + password for `password` (client fields optional).
+- `build_kizuna_payload()` is payload **v2**: `identifierId` and `marketingConsentDealer` (the KIZUNA query responses
+  keep `IdentifierId`/`marketingConsentDEALER`; only the callback body changed). `TODO(PENDIENTE-39)` on `customerId`.
+- `kizuna_client.py::parse_kizuna_response` reads `Received`/`Status` with case-insensitive keys (`Received` only as a
+  JSON bool; `Status` trimmed, cut to 30). 2xx with `Received=false` → `FALLIDO` (no retry); other 2xx → `ENVIADO`
+  (the notifier logs WARNING "Respuesta de KIZUNA sin Status conocido" unless `Accepted`/`Superseded`,
+  case-insensitive). `KizunaSendResult.kizuna_status`; the notifier stores it in `kizuna_notifications.kizuna_status`
+  only when the response brought one (keeps the last one) and adds it to the send/failure logs (never `Message`).
+- Migration `b5a099c1a2b8_kizuna_consent_response` (after `b6b72cd353a6`): the column + v1→v2 key rename on non-sent
+  rows (`PENDIENTE`/`FALLIDO`); downgrade reverts. `tests/test_kizuna_consent_response_migration.py` uses its own DB
+  `<db>_kz_migrations` and runs `command.check`. `tests/test_bo_migrations.py` now stops at `BACKOFFICE_HEAD`
+  (`b6b72cd353a6`) and inserts `kizuna_notifications` with Core (the model has columns newer than v1.4).
+- Inbound: `ConsentRequestData.transaction_id` has `validation_alias=AliasChoices("IdentifierId", "identifierId")`; a
+  `model_validator(mode="wrap")` raises a `ValidationError` located on `IdentifierId` when both names differ
+  ("IdentifierId e identifierId no coinciden"). The JSON schema (full OpenAPI = BackOffice snapshot) is unchanged; only
+  `scripts/export_openapi.py --kizuna` adds the description (`IDENTIFIER_ID_DESCRIPTION`).
+- Mock: `/ymdp_api/token` (password grant, `MOCK_USERNAME`/`MOCK_PASSWORD`, `400 invalid_grant`) and
+  `/ymdp_api/api/consent/consent-response` (v2 validation, KIZUNA's body, `MOCK_CONSENT_STATUS`); `/kizuna/consent-result`
+  is an alias; `received` items add `kizuna_status` and list only `Received=true`. Default `KIZUNA_CALLBACK_URL` is the
+  new route (`localhost` in `Settings`/`.env.example`, `kizuna-mock` in the compose).
+- `deploy/cloudrun.env.yaml` carries the Google Cloud values with markers (`<KIZUNA_BASE_URL>/token`,
+  `<KIZUNA_BASE_URL>/api/consent/consent-response`, `<usuario>`), grant `password`, timeout `60`.
+- Tests: `tests/test_kizuna_consent_response.py` (R1.1–R1.5, R1.7, Postman folder "KIZUNA salida (Token + Consent
+  Response)"), `tests/test_kizuna_mock.py` (rewritten for v2), `tests/test_e2e_local.py::test_accepted_with_kizuna_token_api_password_grant`.
+  Never write KIZUNA's real domain in the repo (public): not even in tests.
+
 ## KIZUNA inbound with Cloud Run IAM (`../requerimientos/INTEGRACION_KIZUNA_CLOUD_RUN_IAM.spec.md`, phase I1)
 
 - Same image, two Cloud Run services: `consent-api` (public: landing, Twilio webhook, BackOffice) and

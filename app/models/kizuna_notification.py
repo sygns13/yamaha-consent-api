@@ -31,6 +31,9 @@ class KizunaNotification(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     last_http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # `Status` de la última respuesta de KIZUNA que lo trajo (Accepted, Superseded, Invalid, Mismatch, NotFound,
+    # Error), también en los fallos (INTEGRACION_KIZUNA_CONSENT_RESPONSE.spec.md, 3.3).
+    kizuna_status: Mapped[str | None] = mapped_column(String(30), nullable=True)
     last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Reclamo del envío: una sola instancia envía cada notificación. Se marca al reclamarla (SELECT ... FOR UPDATE
