@@ -56,7 +56,8 @@ class Settings(BaseSettings):
     landing_base_url: str = ""
     # TODO(PENDIENTE-14): URL y versión vigentes de la política de privacidad.
     privacy_policy_url: str = ""
-    privacy_policy_version: str = "v1"
+    # v1: copia de la página oficial (spec v1.5); v2: aviso "Ficha de clientes" de la landing (spec v1.9).
+    privacy_policy_version: str = "v2"
 
     # --- Twilio WhatsApp ---
     # false: no se envían WhatsApp reales (FakeWhatsAppSender solo registra en el log). true: Twilio.

@@ -4,7 +4,7 @@
 |---|---|
 | Cliente | Yamaha – Perú |
 | Proveedor / Responsable técnico | Cristian Fernando Chávez Torres |
-| Versión del documento | 1.8 — 21/11/2026 (1.7 + la salida hacia KIZUNA (callback de M5) sigue la documentación de KIZUNA: Token API propio con password grant y Consent Response API, especificados en `INTEGRACION_KIZUNA_CONSENT_RESPONSE.spec.md`; cambian el payload del callback (`identifierId`, `marketingConsentDealer`), la respuesta esperada y el mock; `POST /api/v1/consents` acepta también `identifierId`; PENDIENTE-13 resuelto) · 1.7 — 19/11/2026 (1.6 + la entrada de KIZUNA pasa de Apigee a Cloud Run IAM, especificada en `INTEGRACION_KIZUNA_CLOUD_RUN_IAM.spec.md`; solo referencias) · 1.6 — 18/11/2026 (1.5 + autenticación OAuth 2.0 con KIZUNA en ambos sentidos, especificada en `INTEGRACION_KIZUNA_OAUTH2.spec.md`; incorpora las decisiones de la sección 11) |
+| Versión del documento | 1.10 — 29/11/2026 (1.9 + la landing (M6) muestra solo dos checks con textos nuevos; solo el check 1 enlaza el "aviso de privacidad" (en negrita) y el check 3, del Dealer, se oculta y se envía siempre `false`; la intro dice "aviso de privacidad") · 1.9 — 29/11/2026 (1.8 + el pop-up de privacidad de la landing (M6) muestra el aviso de privacidad "Ficha de clientes" que entregó el responsable en Word, en lugar de la copia de la página oficial; `PRIVACY_POLICY_VERSION` pasa a `v2`) · 1.8 — 21/11/2026 (1.7 + la salida hacia KIZUNA (callback de M5) sigue la documentación de KIZUNA: Token API propio con password grant y Consent Response API, especificados en `INTEGRACION_KIZUNA_CONSENT_RESPONSE.spec.md`; cambian el payload del callback (`identifierId`, `marketingConsentDealer`), la respuesta esperada y el mock; `POST /api/v1/consents` acepta también `identifierId`; PENDIENTE-13 resuelto) · 1.7 — 19/11/2026 (1.6 + la entrada de KIZUNA pasa de Apigee a Cloud Run IAM, especificada en `INTEGRACION_KIZUNA_CLOUD_RUN_IAM.spec.md`; solo referencias) · 1.6 — 18/11/2026 (1.5 + autenticación OAuth 2.0 con KIZUNA en ambos sentidos, especificada en `INTEGRACION_KIZUNA_OAUTH2.spec.md`; incorpora las decisiones de la sección 11) |
 | Nube | Google Cloud (proyecto provisto por Yamaha). **Base de datos, backend y landing se despliegan en Google Cloud** |
 | Stack | Python + FastAPI · PostgreSQL (Cloud SQL) · Astro · Twilio WhatsApp |
 | Ambiente | Solo Producción (desarrollo y pruebas en local) |
@@ -30,7 +30,7 @@ Plataforma para gestionar digitalmente las conformidades de tratamiento de datos
 
 1. **KIZUNA** (operado al 100% por Yamaha, fuera de alcance) envía los datos del cliente al **Backend**.
 2. El Backend registra el cliente en la **Base de Datos** y envía un **WhatsApp** (Twilio) con un enlace único.
-3. El cliente abre la **Landing**, marca o desmarca 3 autorizaciones y envía.
+3. El cliente abre la **Landing**, marca o desmarca sus autorizaciones y envía (desde la v1.10 se muestran 2; la del Dealer se envía siempre `false`).
 4. El Backend registra las respuestas y **notifica a KIZUNA** (con reintentos). KIZUNA también puede **consultar** los estados a demanda.
 
 ### 1.1 Dentro del alcance
@@ -202,7 +202,7 @@ Plataforma para gestionar digitalmente las conformidades de tratamiento de datos
 | `transaction_id` | varchar(100) **PK** | no | ID único de la transacción enviado por KIZUNA (`IdentifierId`) |
 | `customer_id` | varchar(20) | no | Identificador del cliente (`customerId`), normalizado (sección M2). Sin tipo de documento. Se conserva siempre |
 | `dealer_code` | varchar(100) | no | Código del Dealer (`dealerCode`). Junto con `customer_id` identifica al cliente. Se conserva siempre |
-| `dealer_name` | varchar(150) | sí | Nombre del Dealer (`dealerName`); se muestra en la landing. Se actualiza en RN-04 si llega |
+| `dealer_name` | varchar(150) | sí | Nombre del Dealer (`dealerName`); se mostraba en el check 3 de la landing hasta la v1.9. Se actualiza en RN-04 si llega |
 | `full_name` | varchar(250) | **sí** | Normalizado (`customerName`). **Se anula en el borrado lógico (RN-01)** |
 | `phone` | char(9) | no | 9 dígitos, sin prefijo de país (`customerPhone`). **Se conserva siempre, por trazabilidad** (también tras el rechazo) |
 | `email` | varchar(254) | sí | `customerEmail`. Opcional; un correo inválido se guarda como `null` (nunca rechaza la solicitud). Se actualiza en RN-04 si llega |
@@ -211,7 +211,7 @@ Plataforma para gestionar digitalmente las conformidades de tratamiento de datos
 | `status` | consent_status | no | Por defecto `PENDIENTE` |
 | `consent_personal_data` | boolean | sí | Check 1. Nulo solo mientras está `PENDIENTE`; un check que llega `null` se guarda `false` |
 | `consent_marketing_yamaha` | boolean | sí | Check 2. En RN-01 se guarda `false` (no se conservan las respuestas de marketing) |
-| `consent_marketing_dealer` | boolean | sí | Check 3. En RN-01 se guarda `false` |
+| `consent_marketing_dealer` | boolean | sí | Check 3. En RN-01 se guarda `false`. Desde la v1.10 la landing no muestra el check 3 y envía siempre `false` |
 | `responded_at` | timestamptz | sí | Fecha y hora de aceptación o rechazo |
 | `is_deleted` | smallint | no | `0` por defecto; `1` = borrado lógico. `CHECK (is_deleted IN (0,1))` |
 | `deleted_at` | timestamptz | sí | |
@@ -528,7 +528,7 @@ Busca por `sha256(token)`.
 - `linkStatus`: `VALID` | `EXPIRED` (`now > expires_at`) | `USED` (`used_at` no nulo). Un enlace usado y además vencido es `USED` (el cliente ya respondió). Un enlace vencido o usado responde `200` con su `linkStatus`.
 - Token inexistente → `404 {"detail": "El enlace no existe"}` (la landing lo trata igual que un enlace inválido).
 - `privacyPolicyUrl` vale `null` si `PRIVACY_POLICY_URL` no está configurada (PENDIENTE-14).
-- `dealerName`: el `dealerName` que envió KIZUNA, que la landing muestra en el check 3 (PENDIENTE-05 resuelto). `null` si KIZUNA no lo envió: la landing muestra "DEALER".
+- `dealerName`: el `dealerName` que envió KIZUNA (PENDIENTE-05 resuelto), o `null` si KIZUNA no lo envió. La landing lo mostraba en el check 3 (con `null`, "DEALER") hasta la v1.9; desde la v1.10 el check 3 está oculto y la landing no lo usa, pero sigue en la respuesta (contrato).
 - **No** devuelve datos personales.
 
 ### `POST /api/v1/public/consent-links/{token}/submit` — registrar respuestas
@@ -656,21 +656,21 @@ Desde la v1.8 el contrato, la autenticación y la respuesta del callback se rige
 **1. `/` — Landing (`/?t={token}`)**
 - Al cargar: si no hay token, ir a `/enlace-invalido`. Si lo hay, `GET /public/consent-links/{token}`; si responde `EXPIRED`, `USED` o `404`, ir a `/enlace-invalido` (con motivo por query, por ejemplo `?motivo=vencido`).
 - Mientras valida, mostrar un indicador de carga.
-- Textos (del mockup, tal cual):
+- Textos (etiqueta, título y botón del mockup; intro y checks desde la v1.10, decisión del responsable del 29/11/2026), tal cual:
   - Etiqueta: **AUTORIZACIÓN DE DATOS**
   - Título: **Tu privacidad es importante**
-  - Intro: "Antes de continuar, revisa la política de privacidad y selecciona las autorizaciones que deseas otorgar."
-  - Check 1: "Acepto la [política de privacidad]" (sin asterisco, ya que se quitó la nota de obligatoriedad)
-  - Check 2: "Autorizo a **YAMAHA** para el tratamiento de mis datos personales con fines de perfilamiento y envío de publicidad, de acuerdo con la [política de privacidad]."
-  - Check 3: "Autorizo al **DEALER** para el tratamiento de mis datos personales con fines de perfilamiento y envío de publicidad, de acuerdo con la [política de privacidad]."
+  - Intro: "Antes de continuar, revisa el aviso de privacidad y selecciona las autorizaciones que deseas otorgar."
+  - Check 1 (`personalDataConsent`): "Declaro haber leído el presente [**aviso de privacidad**] y conocer las condiciones de tratamiento de mis datos personales para las finalidades necesarias." (sin asterisco, ya que se quitó la nota de obligatoriedad). "aviso de privacidad" es el único enlace al pop-up de la política: en negrita, azul y subrayado.
+  - Check 2 (`marketingConsentYMDP`): "Acepto el tratamiento de mis datos personales para recibir beneficios exclusivos, promociones especiales, novedades de la marca, lanzamientos, campañas de mantenimiento y seguridad, opciones de financiamiento, así como recomendaciones y ofertas." Sin enlace.
+  - Check 3 (`marketingConsentDEALER`): **no se muestra** desde la v1.10. La landing lo envía siempre en `false` (la API sigue exigiendo los tres campos). Yamaha confirmó que es así por ahora (29/11/2026).
   - Botón: **ENVIAR**
-- En el check 3, **DEALER** se reemplaza por el `dealerName` que devuelve `GET /public/consent-links/{token}`; si viene `null`, queda "DEALER".
+- Hasta la v1.9 los textos eran los del mockup ("Acepto la [política de privacidad]", "Autorizo a **YAMAHA**…" y "Autorizo al **DEALER**…", con `dealerName` en lugar de "DEALER"), con un enlace a la política en cada check.
 - Los checkboxes inician **desmarcados**. Marcado = aceptado; desmarcado = rechazado.
-- **Política de privacidad en un pop-up** (v1.5, decisión del responsable del 17/11/2026): en las primeras pruebas, abrir la política en una pestaña nueva confundía al cliente. Cada "[política de privacidad]" de los checks abre, **en la misma página**, un pop-up modal con el texto de la política y dos botones abajo: **Aceptar** y **Cancelar**.
+- **Política de privacidad en un pop-up** (v1.5, decisión del responsable del 17/11/2026): en las primeras pruebas, abrir la política en una pestaña nueva confundía al cliente. Cada "[política de privacidad]" de los checks (desde la v1.10, solo el "[aviso de privacidad]" del check 1) abre, **en la misma página**, un pop-up modal con el texto de la política y dos botones abajo: **Aceptar** y **Cancelar**.
   - **Aceptar** marca el check del enlace que abrió el pop-up; **Cancelar** lo desmarca. Cerrar con la tecla **Escape** equivale a Cancelar. El clic en el enlace no cambia el check por sí solo, y los otros checks no cambian.
   - Los checks se pueden seguir marcando y desmarcando directamente, sin abrir el pop-up (RN-01: no hay validación que obligue a leer la política).
-  - **Texto:** copia tal cual de la página oficial `https://www.yamaha-motor.com.pe/politicas-privacidad`, hecha el 17/11/2026, con su numeración y sus enlaces (Anexo 1, Formulario, otras políticas), que abren en una pestaña nueva. Esa página no se puede incrustar en otro sitio (`X-Frame-Options: SAMEORIGIN`), por eso el texto va en la landing. Si Yamaha cambia su política, se actualiza la copia y `PRIVACY_POLICY_VERSION` del backend (⚠️ PENDIENTE-14: Yamaha confirma la URL y la versión vigentes).
-  - Título del pop-up: el de la página oficial, "Políticas de Privacidad". Mientras está abierto, la página de fondo no se desplaza; el texto se desplaza dentro del pop-up y los botones quedan siempre a la vista.
+  - **Texto (v1.9, 29/11/2026):** copia tal cual del aviso de privacidad que entregó el responsable en Word ("CPB - CPB - Aviso de privacidad de tratamiento de datos de clientes - Yamaha Peru(260303.1)(260554.1).docx", título "AVISO DE PRIVACIDAD – FICHA DE CLIENTES"), que reemplaza a la copia de la página oficial `https://www.yamaha-motor.com.pe/politicas-privacidad` (v1.5, 17/11/2026). Se conservan su redacción, mayúsculas, puntuación y erratas, la numeración de sus finalidades (1 necesarias y 2 adicionales, que cita el "PERÍODO DE TRATAMIENTO"), sus viñetas y sus dos tablas de terceros (nombre o razón social, domicilio y país, finalidad de transferencia). Su único enlace es el correo `protecciondedatos@yamaha.com.pe` (`mailto:`). Las tablas son tablas normales desde 640 px; en móvil cada tercero se apila con sus etiquetas. Si Yamaha cambia el aviso, se actualiza la copia y `PRIVACY_POLICY_VERSION` del backend (hoy `v2`; ⚠️ PENDIENTE-14: Yamaha confirma la URL y la versión vigentes).
+  - Título del pop-up: "Políticas de Privacidad" (el de la página oficial, sin cambio); el título del Word va como primera línea del texto. Mientras está abierto, la página de fondo no se desplaza; el texto se desplaza dentro del pop-up y los botones quedan siempre a la vista.
 - **RN-01 prevalece:** se **elimina** del mockup la frase "* Autorización obligatoria para continuar". El botón ENVIAR está **siempre habilitado**. El cliente puede enviar con cualquier combinación de checks, **incluso todos desmarcados**, y así se registra su rechazo. No hay validación que bloquee el envío ni diálogo de confirmación.
 - Al enviar: deshabilitar el botón (evitar doble clic), `POST /submit` y, si la respuesta es exitosa (`ACEPTADO` o `NO_ACEPTADO`), ir a `/gracias`. Ante `410`, ir a `/enlace-invalido`. Ante un error de red, mostrar un mensaje y permitir reintentar.
 
@@ -779,7 +779,7 @@ Desde la v1.8 el contrato, la autenticación y la respuesta del callback se rige
 | `LINK_TTL_HOURS` | `168` | Vigencia del enlace en **horas** (1 semana) |
 | `LANDING_BASE_URL` | `https://consentimiento.dominio.com` | Base del enlace enviado por WhatsApp |
 | `PRIVACY_POLICY_URL` | ⚠️ PENDIENTE-14 | |
-| `PRIVACY_POLICY_VERSION` | `v1` | Se guarda en la evidencia |
+| `PRIVACY_POLICY_VERSION` | `v2` | Se guarda en la evidencia. `v1`: copia de la página oficial (v1.5); `v2`: aviso "Ficha de clientes" (v1.9) |
 | `TWILIO_SEND_ENABLED` | `false` | Enciende o apaga el envío real de WhatsApp. Con `false` no se llama a Twilio: el envío solo se registra en el log y el mensaje queda como `queued` sin SID (desarrollo). Con `true` son obligatorias `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_WHATSAPP_FROM` y `TWILIO_CONTENT_SID` |
 | `TWILIO_ACCOUNT_SID` | | |
 | `TWILIO_AUTH_TOKEN` | *(secreto)* | |
@@ -817,14 +817,14 @@ Los puntos resueltos se conservan con su ID para mantener la trazabilidad (detal
 
 | ID | Tema | Pregunta | Mientras tanto |
 |---|---|---|---|
-| ~~PENDIENTE-05~~ | Dealer | **Resuelto el 05/11/2026:** KIZUNA envía `dealerCode` y `dealerName`; la landing muestra `dealerName` | — |
+| ~~PENDIENTE-05~~ | Dealer | **Resuelto el 05/11/2026:** KIZUNA envía `dealerCode` y `dealerName`; la landing muestra `dealerName` (hasta la v1.9: desde la v1.10 el check 3 está oculto) | — |
 | PENDIENTE-07 | Texto final del mensaje | Yamaha lo cerrará antes de construir la plantilla en Twilio | Bloquea la creación de la plantilla |
 | PENDIENTE-09 | Región de Google Cloud | La define Yamaha | Parámetro `<REGION>` en los comandos |
 | PENDIENTE-10 | Teléfonos extranjeros | Con la regla de 9 dígitos sin prefijo, solo se soportan móviles de Perú. ¿Es correcto? | Se rechaza (422) lo que no tenga 9 dígitos |
 | PENDIENTE-11 | Nombre visible del remitente | Nombre que verá el cliente en WhatsApp (el mockup muestra "YAMAHA***") | — |
 | PENDIENTE-12 | Swagger en Producción | ¿Se deja `/docs` expuesto? | Controlado por `DOCS_ENABLED` |
 | ~~PENDIENTE-13~~ | Callback a KIZUNA | **Resuelto el 21/11/2026 (v1.8)** por la documentación de KIZUNA: URL, autenticación (Token API, password grant), cuerpo y respuesta en `INTEGRACION_KIZUNA_CONSENT_RESPONSE.spec.md`. Quedan abiertos allí las credenciales de UAT (PENDIENTE-35) y los valores de Producción de KIZUNA (PENDIENTE-38) | — |
-| PENDIENTE-14 | Política de privacidad | URL y versión vigentes | Variables de entorno del backend; la landing muestra la copia del 17/11/2026 de la página oficial (M6, v1.5) |
+| PENDIENTE-14 | Política de privacidad | URL y versión vigentes | Variables de entorno del backend; la landing muestra el aviso de privacidad "Ficha de clientes" del Word entregado el 29/11/2026 (M6, v1.9; antes, la copia del 17/11/2026 de la página oficial) con `PRIVACY_POLICY_VERSION=v2` |
 | PENDIENTE-15 | Dominio de la landing | Dominio o subdominio final (probablemente provisto desde Hostinger). **Se requiere antes de crear la plantilla de WhatsApp**, porque el botón usa un dominio fijo | `LANDING_BASE_URL` y `CORS_ALLOWED_ORIGINS` configurables |
 | PENDIENTE-16 | Expiración sin respuesta | Si el enlace vence sin respuesta, ¿se notifica algo a KIZUNA? | No se notifica; el estado queda `PENDIENTE` |
 
@@ -918,3 +918,5 @@ Los puntos resueltos se conservan con su ID para mantener la trazabilidad (detal
 | 18/11/2026 | Autenticación con KIZUNA (v1.6) | OAuth 2.0 client credentials en ambos sentidos, especificado en `requerimientos/INTEGRACION_KIZUNA_OAUTH2.spec.md` (v1.1). Entrada: Apigee emite y valida los tokens de KIZUNA y llama a la API con la API Key de §2.1. Salida: la API obtiene el token del Entra ID de KIZUNA. No cambia el contrato de datos v1.4. Para la autenticación entre KIZUNA y la API manda ese documento; para todo lo demás, este. |
 | 19/11/2026 | Entrada de KIZUNA (v1.7) | Apigee se descarta por costo. La entrada usa Cloud Run IAM + cuenta de servicio (`requerimientos/INTEGRACION_KIZUNA_CLOUD_RUN_IAM.spec.md`): la misma imagen en dos servicios de Cloud Run (público y privado para KIZUNA). La salida sigue en `INTEGRACION_KIZUNA_OAUTH2.spec.md`. No cambia el contrato de datos v1.4 |
 | 21/11/2026 | Salida hacia KIZUNA (v1.8) | KIZUNA documentó su Token API (OAuth 2.0 password grant) y su Consent Response API (`kizuna_docs/`). El callback de M5 cambia dos nombres (`identifierId`, `marketingConsentDealer`), interpreta la respuesta de KIZUNA (`kizuna_notifications.kizuna_status`) y se autentica con el Token API. `POST /api/v1/consents` acepta también `identifierId` (las respuestas siguen con `IdentifierId`). Especificado en `requerimientos/INTEGRACION_KIZUNA_CONSENT_RESPONSE.spec.md`, que manda para el callback y su autenticación. Resuelve PENDIENTE-13 |
+| 29/11/2026 | M6 · Texto de la política de privacidad (v1.9) | El pop-up muestra, tal cual (con sus erratas), el aviso de privacidad "Ficha de clientes" que entregó el responsable en Word, en lugar de la copia de la página oficial de Yamaha. El pop-up sigue titulándose "Políticas de Privacidad" y el título del Word va como primera línea. Sus dos tablas de terceros se apilan en móvil. Sin enlaces salvo el correo. `PRIVACY_POLICY_VERSION` pasa a `v2` para que la evidencia distinga el texto que vio el cliente. No cambian el comportamiento del pop-up, los textos de los checks ni la API. |
+| 29/11/2026 | M6 · Checks de la landing (v1.10) | Se muestran solo dos checks con textos nuevos (ver M6): el 1 ("Declaro haber leído el presente aviso de privacidad…", con "finalidades necesarias" en plural) y el 2 ("Acepto el tratamiento de mis datos personales para recibir beneficios exclusivos…"). Solo "aviso de privacidad" del check 1 abre el pop-up (negrita, azul y subrayado); Aceptar/Cancelar actúan sobre el check 1. El check 3 (marketing del Dealer) se oculta y la landing envía siempre `marketingConsentDEALER: false`; `dealerName` ya no se muestra. La intro dice "revisa el aviso de privacidad". Yamaha confirmó que, por ahora, el consentimiento de marketing del Dealer irá siempre en `false`. No cambian la API, el contrato con KIZUNA ni RN-01. |

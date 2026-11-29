@@ -41,7 +41,7 @@ def test_defaults_from_section_9() -> None:
     assert settings.api_key_enabled is True
     assert settings.api_key_header == "X-API-Key"
     assert settings.link_ttl_hours == 168
-    assert settings.privacy_policy_version == "v1"
+    assert settings.privacy_policy_version == "v2"
     assert settings.twilio_signature_validation_enabled is True
     assert settings.phone_country_prefix == "51"
     assert settings.kizuna_callback_enabled is False

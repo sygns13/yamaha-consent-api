@@ -54,7 +54,7 @@ def submit_url(token: str) -> str:
 @pytest.fixture(autouse=True)
 def policy_settings(test_settings: Settings) -> None:
     test_settings.privacy_policy_url = POLICY_URL
-    test_settings.privacy_policy_version = "v2"
+    test_settings.privacy_policy_version = "v3"
     test_settings.kizuna_callback_url = "http://kizuna-mock:8081/kizuna/consent-result"
 
 
@@ -333,7 +333,7 @@ async def test_evidence_is_recorded(
     assert evidence.link_id == link.id
     assert ipaddress.ip_address(evidence.ip_address) == ipaddress.ip_address("190.236.10.20")
     assert evidence.user_agent == USER_AGENT
-    assert (evidence.policy_version, evidence.policy_url) == ("v2", POLICY_URL)
+    assert (evidence.policy_version, evidence.policy_url) == ("v3", POLICY_URL)
     assert evidence.answers == answers
     assert evidence.submitted_at == consent.responded_at
 
