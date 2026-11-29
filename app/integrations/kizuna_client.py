@@ -47,8 +47,8 @@ class KizunaConfigurationError(RuntimeError):
 def build_kizuna_payload(consent: Consent, zone: ZoneInfo) -> dict[str, Any]:
     """Respuesta final de un IdentifierId, con el contrato del Consent Response API de KIZUNA (v2, sección 3.2).
 
-    Única función que arma el payload. Cada registro (principal o copia vinculada, RN-04) se notifica con su propio
-    identifierId. Los checks nunca van en null: lo que no se marcó y el marketing de un rechazo (RN-01) van en false.
+    Única función que arma el payload. Cada registro se notifica con su propio identifierId (desde la spec v1.11,
+    una vez por cada respuesta del cliente). Los checks nunca van en null: lo que no se marcó y el marketing de un rechazo (RN-01) van en false.
     consentDateTime va con el offset de KIZUNA_TIMEZONE (America/Lima: -05:00). Cuerpo plano, sin `_request`.
     """
     deleted = consent.is_deleted == 1

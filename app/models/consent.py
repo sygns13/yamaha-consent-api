@@ -9,7 +9,6 @@ from sqlalchemy import (
     Index,
     SmallInteger,
     String,
-    text,
 )
 from sqlalchemy.dialects.postgresql import CHAR, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -20,17 +19,14 @@ from app.models.mixins import TimestampMixin
 
 
 class Consent(TimestampMixin, Base):
-    """Registro central, uno por transacción de KIZUNA.
+    """Registro central, uno por transacción de KIZUNA (IdentifierId), con sus enlaces y WhatsApp.
 
-    Hay dos clases de registro:
-    - **Principal** (source_transaction_id nulo): tiene su enlace y su WhatsApp, y el cliente responde en él.
-    - **Copia vinculada** (RN-04 con un ID de transacción nuevo): se registra para que KIZUNA pueda consultarlo y
-      recibir su respuesta, pero no tiene enlace ni WhatsApp. Copia las respuestas del principal; si el principal
-      aún está PENDIENTE, las recibe cuando el cliente responda (M4).
+    Cliente (customer_id) + Dealer (dealer_code) NO es único: desde la spec v1.11 cada IdentifierId nuevo es un
+    registro independiente, aunque el cliente + Dealer tenga otros activos (se quitó el índice único parcial
+    uq_consents_active_customer_dealer, migración c3d8e1f0a9b2).
 
-    Cliente (customer_id) + Dealer (dealer_code) NO es único (RN-05): puede haber varios registros, pero como
-    máximo un principal activo (is_deleted = 0), garantizado por el índice único parcial
-    uq_consents_active_customer_dealer.
+    Hasta la spec v1.10 un IdentifierId nuevo con un registro activo se guardaba como **copia vinculada**
+    (source_transaction_id), sin enlace ni WhatsApp. Ya no se crean: la columna queda solo con esos datos históricos.
     """
 
     __tablename__ = "consents"
@@ -39,13 +35,6 @@ class Consent(TimestampMixin, Base):
         CheckConstraint("source_transaction_id <> transaction_id", name="source_not_self"),
         Index(None, "customer_id", "dealer_code", "is_deleted"),
         Index(None, "created_at"),
-        Index(
-            "uq_consents_active_customer_dealer",
-            "customer_id",
-            "dealer_code",
-            unique=True,
-            postgresql_where=text("is_deleted = 0 AND source_transaction_id IS NULL"),
-        ),
     )
 
     # IdentifierId de KIZUNA.
@@ -54,7 +43,7 @@ class Consent(TimestampMixin, Base):
     customer_id: Mapped[str] = mapped_column(String(20), nullable=False)
     # dealerCode de KIZUNA: junto con customer_id identifica al cliente (RN-03, RN-04, RN-05).
     dealer_code: Mapped[str] = mapped_column(String(100), nullable=False)
-    # dealerName de KIZUNA (opcional): se muestra en la landing. Se actualiza en RN-04.
+    # dealerName de KIZUNA (opcional). Se actualiza en un reenvío (RN-04) si llega.
     dealer_name: Mapped[str | None] = mapped_column(String(150), nullable=True)
     # Se anula en el borrado lógico (RN-01).
     full_name: Mapped[str | None] = mapped_column(String(250), nullable=True)
@@ -81,7 +70,8 @@ class Consent(TimestampMixin, Base):
     # 0 = vigente, 1 = borrado lógico (equivalente a TINYINT).
     is_deleted: Mapped[int] = mapped_column(SmallInteger, nullable=False, default=0, server_default="0")
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    # Solo en copias vinculadas (RN-04 con un ID nuevo): registro principal del que copia las respuestas.
+    # Histórico (hasta la spec v1.10): en las copias vinculadas, el registro principal del que copiaban las respuestas.
+    # Desde la v1.11 no se escribe.
     source_transaction_id: Mapped[str | None] = mapped_column(
         String(100), ForeignKey("consents.transaction_id"), nullable=True, index=True
     )

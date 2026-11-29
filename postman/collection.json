@@ -99,7 +99,7 @@
               "options": { "raw": { "language": "json" } }
             },
             "url": { "raw": "{{base_url}}/api/v1/consents", "host": ["{{base_url}}"], "path": ["api", "v1", "consents"] },
-            "description": "Contrato de KIZUNA: los datos van dentro de `_request`. Genera un `IdentifierId` nuevo en cada envío (`TRX-<timestamp>`) y lo guarda en la variable `transaction_id`. `customerEmail`, `dealerName`, `requestDateTime` (cualquier offset; sin él, la hora del sistema) y `additionalInfo` son opcionales; un correo inválido se guarda como null sin rechazar.\n\n- Sin registro activo del customerId + dealerCode → `201 CREATED`: registro, enlace y WhatsApp (RN-03, RN-05).\n- Con registro activo → `200 UPDATED` (RN-04): se actualizan los datos del cliente, `affectedIdentifierId` es el registro principal y el ID nuevo queda como copia vinculada. Sin WhatsApp.\n\nEl ID también se acepta como `identifierId` (si llegan los dos, deben coincidir; si no, `422`); las respuestas siempre usan `IdentifierId`."
+            "description": "Contrato de KIZUNA: los datos van dentro de `_request`. Genera un `IdentifierId` nuevo en cada envío (`TRX-<timestamp>`) y lo guarda en la variable `transaction_id`. `customerEmail`, `dealerName`, `requestDateTime` (cualquier offset; sin él, la hora del sistema) y `additionalInfo` son opcionales; un correo inválido se guarda como null sin rechazar.\n\n- `IdentifierId` nuevo → `201 CREATED`: registro, enlace y WhatsApp, aunque el customerId + dealerCode ya tenga otros registros (spec v1.11; los anteriores no se tocan y sus enlaces siguen vigentes).\n- `IdentifierId` que ya existe → `200 UPDATED` (RN-04): ver \"Reenviar la misma transacción\".\n\nEl ID también se acepta como `identifierId` (si llegan los dos, deben coincidir; si no, `422`); las respuestas siempre usan `IdentifierId`."
           }
         },
         {
@@ -113,7 +113,7 @@
               "options": { "raw": { "language": "json" } }
             },
             "url": { "raw": "{{base_url}}/api/v1/consents", "host": ["{{base_url}}"], "path": ["api", "v1", "consents"] },
-            "description": "Mismo `IdentifierId`: `200 UPDATED` (datos del cliente actualizados, sin WhatsApp). Si la transacción fue rechazada (NO_ACEPTADO) → `409`."
+            "description": "Mismo `IdentifierId`: `200 UPDATED` (spec v1.11): se actualizan los datos del cliente y se envía un WhatsApp con un enlace nuevo (`whatsapp` trae su estado). Si ya estaba ACEPTADO conserva su respuesta hasta la nueva; si estaba rechazado (NO_ACEPTADO) se reactiva como PENDIENTE. Al responder con un enlace, los demás de esa transacción quedan usados."
           }
         },
         {
@@ -153,7 +153,7 @@
               "host": ["{{base_url}}"],
               "path": ["api", "v1", "consents", "{{transaction_id}}"]
             },
-            "description": "Un registro (principal o copia vinculada). Sin nombre ni teléfono. `404` si no existe."
+            "description": "Un registro (también las copias vinculadas anteriores a la spec v1.11). Sin nombre ni teléfono. `404` si no existe."
           }
         },
         {
@@ -169,7 +169,7 @@
                 { "key": "dealerCode", "value": "{{dealer_code}}", "description": "Opcional" }
               ]
             },
-            "description": "Registros del customerId (y dealerCode), del más reciente al más antiguo. Incluye los rechazados y las copias vinculadas. Sin resultados → `200 []`."
+            "description": "Registros del customerId (y dealerCode), del más reciente al más antiguo. Incluye los rechazados (y las copias vinculadas anteriores a la spec v1.11). Sin resultados → `200 []`."
           }
         }
       ]

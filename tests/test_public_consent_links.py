@@ -577,88 +577,114 @@ async def test_callback_disabled_leaves_the_notification_pending(
     assert (notification.status, notification.attempts) == (NotificationStatus.PENDIENTE, 0)
 
 
-# --- Copias vinculadas (RN-04) ---
+# --- Varios envíos de una misma transacción (RN-04, spec v1.11) ---
 
 
-async def create_copies(client: httpx.AsyncClient, *transaction_ids: str) -> None:
-    for tid in transaction_ids:
-        response = await client.post(
-            CONSENTS_URL,
-            json={"_request": {**BODY, "IdentifierId": tid}},
-            headers={"X-API-Key": "test-api-key"},
-        )
-        assert response.status_code == 200, response.text
-
-
-async def test_acceptance_is_copied_to_pending_linked_copies(
-    public_client: httpx.AsyncClient, token: str, session_factory: Sessions, dispatched: list
+async def test_answering_with_one_link_closes_the_other_links_of_the_transaction(
+    public_client: httpx.AsyncClient,
+    token: str,
+    whatsapp_sender: RecordingWhatsAppSender,
+    session_factory: Sessions,
+    dispatched: list,
 ) -> None:
-    await create_copies(public_client, "TRX-2", "TRX-3")
-    await submit(
+    # KIZUNA reenvía el mismo IdentifierId: llega un segundo WhatsApp con otro enlace; el primero sigue vigente.
+    second = await create_consent(public_client, whatsapp_sender)
+    assert second != token
+    for t in (token, second):
+        assert (await public_client.get(link_url(t))).json()["linkStatus"] == "VALID"
+
+    # Una respuesta por transacción y envío: al responder con uno, el otro queda usado.
+    assert (await submit(public_client, token, ACCEPT_ALL)).status_code == 200
+    assert (await public_client.get(link_url(second))).json()["linkStatus"] == "USED"
+    gone = await submit(public_client, second, REJECT_ALL)
+    assert gone.status_code == 410
+    assert gone.json()["linkStatus"] == "USED"
+
+    links = await all_rows(session_factory, ConsentLink)
+    assert len(links) == 2
+    assert all(link.used_at is not None for link in links)
+    assert (await get_consent(session_factory, "TRX-1")).status == ConsentStatus.ACEPTADO
+    assert await count(session_factory, ConsentEvidence) == 1
+
+
+async def test_a_new_answer_after_a_resend_replaces_the_previous_one(
+    public_client: httpx.AsyncClient,
+    token: str,
+    whatsapp_sender: RecordingWhatsAppSender,
+    session_factory: Sessions,
+    dispatched: list,
+) -> None:
+    assert (await submit(public_client, token, ACCEPT_ALL)).status_code == 200
+    # Reenvío de KIZUNA: el registro conserva su respuesta hasta la nueva.
+    second = await create_consent(public_client, whatsapp_sender)
+    assert (await get_consent(session_factory, "TRX-1")).status == ConsentStatus.ACEPTADO
+
+    assert (await submit(public_client, second, REJECT_ALL)).status_code == 200
+
+    consent = await get_consent(session_factory, "TRX-1")
+    assert (consent.status, consent.is_deleted, consent.full_name) == (ConsentStatus.NO_ACEPTADO, 1, None)
+    assert await count(session_factory, ConsentEvidence) == 2
+    # La notificación de la primera respuesta no se había enviado (el notificador de prueba no envía): queda
+    # reemplazada y solo la nueva queda PENDIENTE.
+    first_notification, second_notification = sorted(
+        await all_rows(session_factory, KizunaNotification), key=lambda n: n.created_at
+    )
+    assert first_notification.status == NotificationStatus.FALLIDO
+    assert first_notification.last_error == "Reemplazada por una respuesta más reciente"
+    assert first_notification.payload["personalDataConsent"] is True
+    assert second_notification.status == NotificationStatus.PENDIENTE
+    assert second_notification.payload["personalDataConsent"] is False
+    assert dispatched == [[first_notification.id], [second_notification.id]]
+
+
+async def test_a_rejected_transaction_resent_by_kizuna_can_be_accepted(
+    public_client: httpx.AsyncClient,
+    token: str,
+    whatsapp_sender: RecordingWhatsAppSender,
+    session_factory: Sessions,
+    dispatched: list,
+) -> None:
+    assert (await submit(public_client, token, REJECT_ALL)).status_code == 200
+    # El reenvío reactiva el registro (PENDIENTE, con el nombre de la nueva solicitud) y envía otro enlace.
+    second = await create_consent(public_client, whatsapp_sender, customerName="juan carlos pérez")
+    assert (await public_client.get(link_url(second))).json()["linkStatus"] == "VALID"
+
+    response = await submit(
         public_client,
-        token,
-        {"personalDataConsent": True, "marketingConsentYMDP": False, "marketingConsentDEALER": True},
+        second,
+        {"personalDataConsent": True, "marketingConsentYMDP": True, "marketingConsentDEALER": False},
+    )
+    assert response.json() == {"status": "ACEPTADO"}
+    consent = await get_consent(session_factory, "TRX-1")
+    assert (consent.status, consent.is_deleted, consent.deleted_at) == (ConsentStatus.ACEPTADO, 0, None)
+    assert consent.full_name == "JUAN CARLOS PÉREZ"
+    assert (
+        consent.consent_personal_data,
+        consent.consent_marketing_yamaha,
+        consent.consent_marketing_dealer,
+    ) == (
+        True,
+        True,
+        False,
     )
 
-    primary = await get_consent(session_factory, "TRX-1")
-    for tid in ("TRX-2", "TRX-3"):
-        copy = await get_consent(session_factory, tid)
-        assert copy.status == ConsentStatus.ACEPTADO
-        assert (copy.consent_personal_data, copy.consent_marketing_yamaha, copy.consent_marketing_dealer) == (
-            True,
-            False,
-            True,
-        )
-        assert copy.responded_at == primary.responded_at
-        assert copy.is_deleted == 0
 
-    # Una notificación por cada ID de transacción, cada una con su propio transaction_id.
-    notifications = await all_rows(session_factory, KizunaNotification)
-    assert sorted(n.transaction_id for n in notifications) == ["TRX-1", "TRX-2", "TRX-3"]
-    assert all(n.payload["identifierId"] == n.transaction_id for n in notifications)
-    assert all(n.payload["personalDataConsent"] is True for n in notifications)
-    assert sorted(dispatched[0]) == sorted(n.id for n in notifications)
-
-
-async def test_rejection_applies_rn01_to_pending_linked_copies(
-    public_client: httpx.AsyncClient, token: str, session_factory: Sessions, dispatched: list
+async def test_resend_during_submit_never_loses_the_answer(
+    public_client: httpx.AsyncClient,
+    token: str,
+    whatsapp_sender: RecordingWhatsAppSender,
+    session_factory: Sessions,
+    dispatched: list,
 ) -> None:
-    await create_copies(public_client, "TRX-2")
-    await submit(
-        public_client,
-        token,
-        {"personalDataConsent": False, "marketingConsentYMDP": True, "marketingConsentDEALER": True},
-    )
-
-    copy = await get_consent(session_factory, "TRX-2")
-    assert copy.status == ConsentStatus.NO_ACEPTADO
-    assert (copy.is_deleted, copy.full_name) == (1, None)
-    assert (copy.consent_personal_data, copy.consent_marketing_yamaha, copy.consent_marketing_dealer) == (
-        False,
-        False,
-        False,
-    )
-    assert (copy.customer_id, copy.dealer_code, copy.phone) == ("12345678", "DEALER-001", "987654321")
-
-    notifications = await all_rows(session_factory, KizunaNotification)
-    assert sorted(n.transaction_id for n in notifications) == ["TRX-1", "TRX-2"]
-    assert all(n.payload["marketingConsentYMDP"] is False for n in notifications)
-
-
-async def test_new_id_arriving_during_submit_ends_answered(
-    public_client: httpx.AsyncClient, token: str, session_factory: Sessions, dispatched: list
-) -> None:
-    # M2 (ID nuevo) y M4 (respuesta) a la vez: la copia nunca queda PENDIENTE.
-    _, response = await asyncio.gather(
+    # M2 (reenvío) y M4 (respuesta) a la vez: se serializan por la fila del registro.
+    answered, resent = await asyncio.gather(
         submit(public_client, token, ACCEPT_ALL),
-        public_client.post(
-            CONSENTS_URL,
-            json={"_request": {**BODY, "IdentifierId": "TRX-2"}},
-            headers={"X-API-Key": "test-api-key"},
-        ),
+        public_client.post(CONSENTS_URL, json={"_request": BODY}, headers={"X-API-Key": "test-api-key"}),
     )
-    assert response.status_code == 200
-    assert (await get_consent(session_factory, "TRX-2")).status == ConsentStatus.ACEPTADO
+    assert (answered.status_code, resent.status_code) == (200, 200)
+    assert (await get_consent(session_factory, "TRX-1")).status == ConsentStatus.ACEPTADO
+    assert await count(session_factory, ConsentLink) == 2
+    assert len(whatsapp_sender.calls) == 2
 
 
 # --- Seguridad ---

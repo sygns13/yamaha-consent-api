@@ -143,10 +143,10 @@ async def test_each_link_gets_a_different_token(
     assert hashes == {hash_token(t) for t in tokens}
 
 
-# --- RN-04: mismo transaction_id (200) ---
+# --- RN-04 (spec v1.11): reenvío del mismo IdentifierId (200 UPDATED, enlace y WhatsApp nuevos) ---
 
 
-async def test_rn04_same_transaction_id_updates_customer_data(
+async def test_rn04_same_transaction_id_updates_data_and_sends_a_new_whatsapp(
     api_client: httpx.AsyncClient, session_factory: Sessions, whatsapp_sender: RecordingWhatsAppSender
 ) -> None:
     await post(api_client)
@@ -163,7 +163,7 @@ async def test_rn04_same_transaction_id_updates_customer_data(
         "result": "UPDATED",
         "affectedIdentifierId": "TRX-000123",
         "status": "PENDIENTE",
-        "whatsapp": None,
+        "whatsapp": {"status": "queued", "errorCode": None},
     }
     consent = await get_consent(session_factory, "TRX-000123")
     assert consent.full_name == "JUAN CARLOS PÉREZ"
@@ -175,10 +175,19 @@ async def test_rn04_same_transaction_id_updates_customer_data(
         for r in await all_rows(session_factory, ConsentRequest)
     ]
     assert actions == [("TRX-000123", "TRX-000123", "CREATED"), ("TRX-000123", "TRX-000123", "UPDATED")]
-    # Sin enlace ni WhatsApp nuevos.
-    assert await count(session_factory, ConsentLink) == 1
-    assert await count(session_factory, WhatsappMessage) == 1
-    assert len(whatsapp_sender.calls) == 1
+    # Enlace y WhatsApp nuevos, al teléfono nuevo. El enlace anterior sigue vigente (sin usar).
+    links = await all_rows(session_factory, ConsentLink)
+    assert [(link.transaction_id, link.used_at) for link in links] == [
+        ("TRX-000123", None),
+        ("TRX-000123", None),
+    ]
+    messages = await all_rows(session_factory, WhatsappMessage)
+    assert sorted(m.to_phone for m in messages) == ["whatsapp:+51987654321", "whatsapp:+51999888777"]
+    assert {m.link_id for m in messages} == {link.id for link in links}
+    assert [c["to"] for c in whatsapp_sender.calls] == ["whatsapp:+51987654321", "whatsapp:+51999888777"]
+    tokens = [c["token"] for c in whatsapp_sender.calls]
+    assert tokens[0] != tokens[1]
+    assert {link.token_hash for link in links} == {hash_token(t) for t in tokens}
 
 
 async def test_rn04_same_transaction_id_keeps_customer_id_and_dealer_code_of_the_record(
@@ -208,10 +217,97 @@ async def test_rn04_keeps_additional_info_when_not_sent(
     assert (await get_consent(session_factory, "TRX-000123")).additional_info is None
 
 
-# --- RN-04: nuevo transaction_id con registro activo (200, sin WhatsApp) ---
+async def test_rn04_resend_of_an_accepted_record_keeps_its_answer_until_the_new_one(
+    api_client: httpx.AsyncClient, session_factory: Sessions, whatsapp_sender: RecordingWhatsAppSender
+) -> None:
+    await post(api_client)
+    answered_at = datetime(2026, 11, 3, 15, 0, tzinfo=UTC)
+    await accept(session_factory, "TRX-000123", responded_at=answered_at)
+
+    response = await post(api_client)
+    assert response.status_code == 200
+    assert response.json()["status"] == "ACEPTADO"
+    assert response.json()["whatsapp"] == {"status": "queued", "errorCode": None}
+
+    consent = await get_consent(session_factory, "TRX-000123")
+    assert consent.status == ConsentStatus.ACEPTADO
+    assert (
+        consent.consent_personal_data,
+        consent.consent_marketing_yamaha,
+        consent.consent_marketing_dealer,
+    ) == (
+        True,
+        False,
+        True,
+    )
+    assert consent.responded_at == answered_at
+    assert len(whatsapp_sender.calls) == 2
+    assert await count(session_factory, ConsentLink) == 2
 
 
-async def test_rn04_new_transaction_id_with_active_record(
+async def test_rn04_resend_of_a_rejected_record_reactivates_it_as_pending(
+    api_client: httpx.AsyncClient, session_factory: Sessions, whatsapp_sender: RecordingWhatsAppSender
+) -> None:
+    await post(api_client)
+    await reject(session_factory, "TRX-000123")
+
+    # Antes de la spec v1.11 respondía 409 sin cambios.
+    response = await post(api_client, customerName="nuevo nombre")
+    assert response.status_code == 200
+    assert response.json() == {
+        "IdentifierId": "TRX-000123",
+        "result": "UPDATED",
+        "affectedIdentifierId": "TRX-000123",
+        "status": "PENDIENTE",
+        "whatsapp": {"status": "queued", "errorCode": None},
+    }
+    consent = await get_consent(session_factory, "TRX-000123")
+    assert (consent.status, consent.is_deleted, consent.deleted_at) == (ConsentStatus.PENDIENTE, 0, None)
+    assert consent.full_name == "NUEVO NOMBRE"
+    assert (
+        consent.consent_personal_data,
+        consent.consent_marketing_yamaha,
+        consent.consent_marketing_dealer,
+        consent.responded_at,
+    ) == (None, None, None, None)
+    assert len(whatsapp_sender.calls) == 2
+    assert await count(session_factory, ConsentLink) == 2
+    assert await count(session_factory, Consent) == 1
+
+
+async def test_rn04_resend_of_a_historical_linked_copy_gives_it_a_link(
+    api_client: httpx.AsyncClient, session_factory: Sessions, whatsapp_sender: RecordingWhatsAppSender
+) -> None:
+    # Copias vinculadas creadas antes de la spec v1.11 (sin enlace): su reenvío sigue el flujo completo.
+    await post(api_client)
+    async with session_factory.begin() as session:
+        primary = await session.get(Consent, "TRX-000123")
+        session.add(
+            Consent(
+                transaction_id="TRX-COPY",
+                source_transaction_id="TRX-000123",
+                customer_id=primary.customer_id,
+                dealer_code=primary.dealer_code,
+                full_name=primary.full_name,
+                phone=primary.phone,
+                requested_at=primary.requested_at,
+                status=ConsentStatus.PENDIENTE,
+                is_deleted=0,
+            )
+        )
+
+    response = await post(api_client, IdentifierId="TRX-COPY")
+    assert response.status_code == 200
+    assert response.json()["affectedIdentifierId"] == "TRX-COPY"
+    links = await all_rows(session_factory, ConsentLink)
+    assert sorted(link.transaction_id for link in links) == ["TRX-000123", "TRX-COPY"]
+    assert [c["transaction_id"] for c in whatsapp_sender.calls] == ["TRX-000123", "TRX-COPY"]
+
+
+# --- IdentifierId nuevo para un cliente + Dealer con otros registros (201, registro independiente) ---
+
+
+async def test_new_transaction_id_for_the_same_customer_creates_an_independent_record(
     api_client: httpx.AsyncClient, session_factory: Sessions, whatsapp_sender: RecordingWhatsAppSender
 ) -> None:
     await post(api_client)
@@ -219,160 +315,78 @@ async def test_rn04_new_transaction_id_with_active_record(
         api_client, IdentifierId="TRX-000999", customerName="juan pérez", customerPhone="911222333"
     )
 
-    assert response.status_code == 200
+    # Antes de la spec v1.11: 200 UPDATED, copia vinculada sin WhatsApp.
+    assert response.status_code == 201
     assert response.json() == {
         "IdentifierId": "TRX-000999",
-        "result": "UPDATED",
-        "affectedIdentifierId": "TRX-000123",
+        "result": "CREATED",
+        "affectedIdentifierId": "TRX-000999",
         "status": "PENDIENTE",
-        "whatsapp": None,
+        "whatsapp": {"status": "queued", "errorCode": None},
     }
-    # Se actualizan los datos del cliente en el registro principal (RN-04)...
-    primary = await get_consent(session_factory, "TRX-000123")
-    assert primary.full_name == "JUAN PÉREZ"
-    assert primary.phone == "911222333"
-    assert primary.source_transaction_id is None
-
-    # ...y el ID nuevo se registra como copia vinculada, PENDIENTE como el principal.
-    copy = await get_consent(session_factory, "TRX-000999")
-    assert copy is not None
-    assert copy.source_transaction_id == "TRX-000123"
-    assert (copy.customer_id, copy.dealer_code, copy.dealer_name) == ("12345678", "DEALER-001", "ABC Motors")
-    assert (copy.full_name, copy.phone) == ("JUAN PÉREZ", "911222333")
-    assert copy.status == ConsentStatus.PENDIENTE
-    assert copy.is_deleted == 0
-    assert (copy.consent_personal_data, copy.consent_marketing_yamaha, copy.consent_marketing_dealer) == (
-        None,
-        None,
-        None,
+    new = await get_consent(session_factory, "TRX-000999")
+    assert new.source_transaction_id is None
+    assert (new.customer_id, new.dealer_code, new.full_name, new.phone) == (
+        "12345678",
+        "DEALER-001",
+        "JUAN PÉREZ",
+        "911222333",
     )
-    assert copy.responded_at is None
-
-    last_request = (await all_rows(session_factory, ConsentRequest))[-1]
-    assert (last_request.transaction_id, last_request.consent_transaction_id, last_request.action) == (
-        "TRX-000999",
-        "TRX-000123",
-        "UPDATED",
+    # El registro anterior no se toca y su enlace sigue vigente.
+    old = await get_consent(session_factory, "TRX-000123")
+    assert (old.full_name, old.phone, old.status) == (
+        "JUAN PÉREZ GÓMEZ",
+        "987654321",
+        ConsentStatus.PENDIENTE,
     )
-    # La copia no tiene enlace ni WhatsApp.
-    assert len(whatsapp_sender.calls) == 1
     links = await all_rows(session_factory, ConsentLink)
-    assert [link.transaction_id for link in links] == ["TRX-000123"]
-    assert await count(session_factory, WhatsappMessage) == 1
+    assert sorted((link.transaction_id, link.used_at) for link in links) == [
+        ("TRX-000123", None),
+        ("TRX-000999", None),
+    ]
+    assert [c["transaction_id"] for c in whatsapp_sender.calls] == ["TRX-000123", "TRX-000999"]
+    assert [c["to"] for c in whatsapp_sender.calls] == ["whatsapp:+51987654321", "whatsapp:+51911222333"]
+    actions = [(r.transaction_id, r.action) for r in await all_rows(session_factory, ConsentRequest)]
+    assert actions == [("TRX-000123", "CREATED"), ("TRX-000999", "CREATED")]
 
 
-async def test_rn04_copy_of_an_accepted_record_gets_the_answers(
-    api_client: httpx.AsyncClient, session_factory: Sessions
+async def test_new_transaction_id_after_acceptance_creates_a_new_pending_record(
+    api_client: httpx.AsyncClient, session_factory: Sessions, whatsapp_sender: RecordingWhatsAppSender
 ) -> None:
     await post(api_client)
     await accept(session_factory, "TRX-000123")
 
     response = await post(api_client, IdentifierId="TRX-000999")
-    assert response.status_code == 200
-    assert response.json()["status"] == "ACEPTADO"
-    assert response.json()["affectedIdentifierId"] == "TRX-000123"
-
-    primary = await get_consent(session_factory, "TRX-000123")
-    copy = await get_consent(session_factory, "TRX-000999")
-    # El principal no se toca...
-    assert primary.status == ConsentStatus.ACEPTADO
-    assert (
-        primary.consent_personal_data,
-        primary.consent_marketing_yamaha,
-        primary.consent_marketing_dealer,
-    ) == (
-        True,
-        False,
-        True,
-    )
-    # ...y la copia nace con las mismas respuestas.
-    assert copy.status == ConsentStatus.ACEPTADO
-    assert (copy.consent_personal_data, copy.consent_marketing_yamaha, copy.consent_marketing_dealer) == (
-        True,
-        False,
-        True,
-    )
-    assert copy.responded_at == primary.responded_at
-    assert copy.source_transaction_id == "TRX-000123"
+    assert response.status_code == 201
+    assert response.json()["status"] == "PENDIENTE"
+    assert (await get_consent(session_factory, "TRX-000123")).status == ConsentStatus.ACEPTADO
+    assert (await get_consent(session_factory, "TRX-000999")).status == ConsentStatus.PENDIENTE
+    assert len(whatsapp_sender.calls) == 2
 
 
-async def test_rn04_several_new_ids_link_to_the_primary_not_to_a_copy(
+async def test_several_new_ids_for_the_same_customer_each_get_their_whatsapp(
     api_client: httpx.AsyncClient, session_factory: Sessions, whatsapp_sender: RecordingWhatsAppSender
 ) -> None:
-    await post(api_client)
-    for tid in ("TRX-A", "TRX-B", "TRX-C"):
+    for tid in ("TRX-000123", "TRX-A", "TRX-B", "TRX-C"):
         response = await post(api_client, IdentifierId=tid)
-        assert response.status_code == 200
-        assert response.json()["affectedIdentifierId"] == "TRX-000123"
+        assert response.status_code == 201
+        assert response.json()["affectedIdentifierId"] == tid
 
-    for tid in ("TRX-A", "TRX-B", "TRX-C"):
-        assert (await get_consent(session_factory, tid)).source_transaction_id == "TRX-000123"
-    assert await count(session_factory, Consent) == 4
-    assert len(whatsapp_sender.calls) == 1
-
-
-async def test_rn04_resending_a_linked_copy_updates_only_that_copy(
-    api_client: httpx.AsyncClient, session_factory: Sessions, whatsapp_sender: RecordingWhatsAppSender
-) -> None:
-    await post(api_client)
-    await post(api_client, IdentifierId="TRX-000999")
-
-    response = await post(api_client, IdentifierId="TRX-000999", customerName="nombre corregido")
-    assert response.status_code == 200
-    assert response.json()["affectedIdentifierId"] == "TRX-000999"
-    assert (await get_consent(session_factory, "TRX-000999")).full_name == "NOMBRE CORREGIDO"
-    assert (await get_consent(session_factory, "TRX-000123")).full_name == "JUAN PÉREZ GÓMEZ"
-    assert await count(session_factory, Consent) == 2
-    assert len(whatsapp_sender.calls) == 1
+    consents = await all_rows(session_factory, Consent)
+    assert len(consents) == 4
+    assert all(c.source_transaction_id is None and c.is_deleted == 0 for c in consents)
+    assert await count(session_factory, ConsentLink) == 4
+    assert len(whatsapp_sender.calls) == 4
 
 
-async def test_rn05_after_rejection_ignores_old_rejected_copies(
-    api_client: httpx.AsyncClient, session_factory: Sessions, whatsapp_sender: RecordingWhatsAppSender
-) -> None:
-    await post(api_client)
-    await post(api_client, IdentifierId="TRX-COPY")
-    # M4 rechaza el principal y propaga el rechazo a la copia.
-    await reject(session_factory, "TRX-000123")
-    await reject(session_factory, "TRX-COPY")
-
-    response = await post(api_client, IdentifierId="TRX-NEW")
-    assert response.status_code == 201
-    assert (await get_consent(session_factory, "TRX-NEW")).source_transaction_id is None
-    assert len(whatsapp_sender.calls) == 2
-
-
-async def test_active_copy_does_not_count_as_the_active_record(
-    api_client: httpx.AsyncClient, session_factory: Sessions, whatsapp_sender: RecordingWhatsAppSender
-) -> None:
-    # Datos de borde: el principal fue rechazado pero su copia quedó activa (no debería pasar con M4).
-    # Igual se crea un principal nuevo con su enlace: el cliente necesita un enlace para responder.
-    await post(api_client)
-    await post(api_client, IdentifierId="TRX-COPY")
-    await reject(session_factory, "TRX-000123")
-
-    response = await post(api_client, IdentifierId="TRX-NEW")
-    assert response.status_code == 201
-    assert len(whatsapp_sender.calls) == 2
-
-
-async def test_rn04_customer_id_is_matched_after_normalization(
+async def test_customer_id_and_dealer_code_are_normalized_in_new_records(
     api_client: httpx.AsyncClient, session_factory: Sessions
 ) -> None:
     await post(api_client)
-    response = await post(
-        api_client,
-        IdentifierId="TRX-2",
-        customerId="1234-5678",
-        dealerCode=" DEALER-001 ",
-    )
-    assert response.status_code == 200
-    assert response.json()["affectedIdentifierId"] == "TRX-000123"
-    copy = await get_consent(session_factory, "TRX-2")
-    assert (copy.customer_id, copy.dealer_code, copy.source_transaction_id) == (
-        "12345678",
-        "DEALER-001",
-        "TRX-000123",
-    )
+    response = await post(api_client, IdentifierId="TRX-2", customerId="1234-5678", dealerCode=" DEALER-001 ")
+    assert response.status_code == 201
+    new = await get_consent(session_factory, "TRX-2")
+    assert (new.customer_id, new.dealer_code, new.source_transaction_id) == ("12345678", "DEALER-001", None)
 
 
 # --- RN-03: mismo cliente con otro Dealer (201) ---
@@ -396,11 +410,10 @@ async def test_rn03_same_customer_other_dealer_creates_new_record(
 async def test_document_type_is_no_longer_part_of_the_customer(
     api_client: httpx.AsyncClient, session_factory: Sessions
 ) -> None:
-    # KIZUNA no envía tipo de documento: un campo desconocido se ignora y el customerId identifica al cliente.
-    await post(api_client)
-    response = await post(api_client, IdentifierId="TRX-2", document_type="CE")
-    assert response.status_code == 200
-    assert response.json()["affectedIdentifierId"] == "TRX-000123"
+    # KIZUNA no envía tipo de documento: un campo desconocido se ignora.
+    response = await post(api_client, document_type="CE")
+    assert response.status_code == 201
+    assert (await get_consent(session_factory, "TRX-000123")).customer_id == "12345678"
 
 
 async def test_alphanumeric_customer_id_is_accepted_and_uppercased(
@@ -504,40 +517,6 @@ async def test_rn05_new_transaction_after_rejection_creates_new_record_and_whats
     assert [c["transaction_id"] for c in whatsapp_sender.calls] == ["TRX-000123", "TRX-000200"]
 
 
-async def test_rn05_then_rn04_updates_the_new_active_record(
-    api_client: httpx.AsyncClient, session_factory: Sessions
-) -> None:
-    await post(api_client)
-    await reject(session_factory, "TRX-000123")
-    await post(api_client, IdentifierId="TRX-000200")
-
-    response = await post(api_client, IdentifierId="TRX-000300")
-    assert response.status_code == 200
-    assert response.json()["affectedIdentifierId"] == "TRX-000200"
-
-
-async def test_resending_rejected_transaction_id_returns_409_without_changes(
-    api_client: httpx.AsyncClient, session_factory: Sessions, whatsapp_sender: RecordingWhatsAppSender
-) -> None:
-    await post(api_client)
-    await reject(session_factory, "TRX-000123")
-    requests_before = await count(session_factory, ConsentRequest)
-
-    response = await post(api_client, customerName="nuevo nombre")
-    assert response.status_code == 409
-    assert response.json() == {
-        "detail": "La transacción ya existe y fue rechazada (NO_ACEPTADO); no se modificó ningún dato",
-        "IdentifierId": "TRX-000123",
-        "status": "NO_ACEPTADO",
-        "isDeleted": 1,
-    }
-    consent = await get_consent(session_factory, "TRX-000123")
-    assert consent.full_name is None
-    assert await count(session_factory, ConsentRequest) == requests_before
-    assert await count(session_factory, Consent) == 1
-    assert len(whatsapp_sender.calls) == 1
-
-
 # --- Fallo del WhatsApp (no es 5xx) ---
 
 
@@ -584,33 +563,29 @@ async def test_unexpected_sender_exception_is_recorded_not_500(
 # --- Concurrencia ---
 
 
-async def test_concurrent_new_transactions_for_same_customer_create_only_one_primary(
+async def test_concurrent_new_transactions_for_same_customer_create_independent_records(
     api_client: httpx.AsyncClient, session_factory: Sessions, whatsapp_sender: RecordingWhatsAppSender
 ) -> None:
     responses = await asyncio.gather(*(post(api_client, IdentifierId=f"TRX-C{i}") for i in range(8)))
 
-    codes = sorted(r.status_code for r in responses)
-    assert codes == [200] * 7 + [201]
-    created = next(r.json() for r in responses if r.status_code == 201)
-    assert {r.json()["affectedIdentifierId"] for r in responses} == {created["IdentifierId"]}
-    # Un solo principal con enlace y WhatsApp; los otros 7 IDs son copias vinculadas a él.
+    assert all(r.status_code == 201 for r in responses)
     consents = await all_rows(session_factory, Consent)
     assert len(consents) == 8
-    primaries = [c for c in consents if c.source_transaction_id is None]
-    assert [p.transaction_id for p in primaries] == [created["IdentifierId"]]
-    assert {c.source_transaction_id for c in consents if c not in primaries} == {created["IdentifierId"]}
-    assert await count(session_factory, ConsentLink) == 1
-    assert len(whatsapp_sender.calls) == 1
+    assert all(c.source_transaction_id is None for c in consents)
+    assert await count(session_factory, ConsentLink) == 8
+    assert len(whatsapp_sender.calls) == 8
     assert await count(session_factory, ConsentRequest) == 8
 
 
 async def test_concurrent_resends_of_the_same_transaction(
     api_client: httpx.AsyncClient, session_factory: Sessions, whatsapp_sender: RecordingWhatsAppSender
 ) -> None:
+    # Serializados por el advisory lock del transaction_id: un CREATED y cinco reenvíos, cada uno con su WhatsApp.
     responses = await asyncio.gather(*(post(api_client) for _ in range(6)))
     assert sorted(r.status_code for r in responses) == [200] * 5 + [201]
     assert await count(session_factory, Consent) == 1
-    assert len(whatsapp_sender.calls) == 1
+    assert await count(session_factory, ConsentLink) == 6
+    assert len(whatsapp_sender.calls) == 6
 
 
 async def test_concurrent_requests_for_different_customers_do_not_block_each_other(
@@ -697,7 +672,7 @@ async def test_identifier_id_in_lowercase_follows_rn04(
 ) -> None:
     await post(api_client)
 
-    # Reenvío del mismo ID con el otro nombre: 200 UPDATED sobre el mismo registro, sin WhatsApp nuevo.
+    # Reenvío del mismo ID con el otro nombre: 200 UPDATED sobre el mismo registro, con WhatsApp nuevo.
     resend = await api_client.post(URL, json=with_lowercase_id("TRX-000123", customerPhone="911222333"))
     assert resend.status_code == 200
     assert (resend.json()["IdentifierId"], resend.json()["affectedIdentifierId"]) == (
@@ -706,15 +681,15 @@ async def test_identifier_id_in_lowercase_follows_rn04(
     )
     assert (await get_consent(session_factory, "TRX-000123")).phone == "911222333"
 
-    # ID nuevo para el mismo cliente y dealer: copia vinculada (200), como con IdentifierId.
+    # ID nuevo para el mismo cliente y dealer: registro independiente (201), como con IdentifierId.
     new_id = await api_client.post(URL, json=with_lowercase_id("TRX-000999"))
-    assert new_id.status_code == 200
+    assert new_id.status_code == 201
     assert (new_id.json()["IdentifierId"], new_id.json()["affectedIdentifierId"]) == (
         "TRX-000999",
-        "TRX-000123",
+        "TRX-000999",
     )
-    assert (await get_consent(session_factory, "TRX-000999")).source_transaction_id == "TRX-000123"
-    assert len(whatsapp_sender.calls) == 1
+    assert (await get_consent(session_factory, "TRX-000999")).source_transaction_id is None
+    assert len(whatsapp_sender.calls) == 3
 
     # La consulta responde con IdentifierId (las respuestas no cambian).
     query = await api_client.get(f"{URL}/TRX-000999")
@@ -822,11 +797,13 @@ async def test_responses_and_logs_have_no_personal_data(
 ) -> None:
     with caplog.at_level(logging.DEBUG):
         created = await post(api_client)
-        updated = await post(api_client, IdentifierId="TRX-2")
+        updated = await post(api_client)
+        other = await post(api_client, IdentifierId="TRX-2")
 
-    token = whatsapp_sender.calls[0]["token"]
-    for text in (created.text, updated.text, caplog.text):
-        for secret in ("12345678", "987654321", "JUAN", "PÉREZ", "juan.perez", token):
+    tokens = [call["token"] for call in whatsapp_sender.calls]
+    assert len(tokens) == 3
+    for text in (created.text, updated.text, other.text, caplog.text):
+        for secret in ("12345678", "987654321", "JUAN", "PÉREZ", "juan.perez", *tokens):
             assert secret not in text
 
 
@@ -835,4 +812,6 @@ def test_route_is_documented_with_api_key_and_responses() -> None:
 
     operation = app.openapi()["paths"][URL]["post"]
     assert operation["security"] == [{"ApiKey": []}]
-    assert {"200", "201", "409", "422"} <= set(operation["responses"])
+    assert {"200", "201", "422"} <= set(operation["responses"])
+    # Desde la spec v1.11 un IdentifierId rechazado se reactiva: ya no hay 409.
+    assert "409" not in operation["responses"]

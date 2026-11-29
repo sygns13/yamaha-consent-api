@@ -91,17 +91,14 @@ async def test_same_customer_and_dealer_allowed_when_previous_is_deleted(session
     assert set(rows) == {"TEST-OLD", "TEST-NEW"}
 
 
-async def test_two_active_rows_for_same_customer_and_dealer_fail(session: AsyncSession) -> None:
-    session.add(make_consent("TEST-A1"))
+async def test_several_active_rows_for_same_customer_and_dealer_are_allowed(session: AsyncSession) -> None:
+    # Spec v1.11: cada IdentifierId es un registro independiente (se quitó uq_consents_active_customer_dealer).
+    session.add_all([make_consent("TEST-A1"), make_consent("TEST-A2")])
     await session.flush()
 
-    session.add(make_consent("TEST-A2"))
-    with pytest.raises(IntegrityError, match="uq_consents_active_customer_dealer"):
-        await session.flush()
 
-
-async def test_active_linked_copies_are_allowed_next_to_the_active_primary(session: AsyncSession) -> None:
-    # RN-04 con un ID nuevo: el índice único parcial solo cuenta los registros principales.
+async def test_historical_linked_copies_are_still_valid_rows(session: AsyncSession) -> None:
+    # Copias vinculadas de antes de la spec v1.11: la columna y sus restricciones se conservan.
     session.add(make_consent("TEST-P"))
     await session.flush()
     session.add_all(

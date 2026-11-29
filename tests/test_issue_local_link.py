@@ -7,6 +7,7 @@ import httpx
 import pytest
 
 from app.core.config import Settings
+from app.models import Consent, ConsentStatus
 from scripts import issue_local_link
 from tests.conftest import TEST_API_KEY, RecordingWhatsAppSender
 from tests.db_helpers import Sessions
@@ -61,17 +62,34 @@ async def test_issued_token_opens_the_link_and_replaces_the_old_one(
     [
         ("missing", "No existe la transacción"),
         ("copy", "es una copia vinculada"),
-        ("answered", "ya tiene respuesta (ACEPTADO)"),
+        ("answered", "no tiene un enlace sin usar"),
     ],
 )
 async def test_refuses_transactions_without_a_usable_link(
-    api_client: httpx.AsyncClient, whatsapp_sender: RecordingWhatsAppSender, setup: str, message: str
+    api_client: httpx.AsyncClient,
+    whatsapp_sender: RecordingWhatsAppSender,
+    session_factory: Sessions,
+    setup: str,
+    message: str,
 ) -> None:
     target = "TRX-1"
     if setup != "missing":
         await register(api_client)
     if setup == "copy":
-        await register(api_client, IdentifierId="TRX-2")
+        # Copia vinculada histórica (anterior a la spec v1.11): no tiene enlace.
+        async with session_factory.begin() as session:
+            session.add(
+                Consent(
+                    transaction_id="TRX-2",
+                    source_transaction_id="TRX-1",
+                    customer_id="12345678",
+                    dealer_code="DEALER-001",
+                    phone="987654321",
+                    requested_at=(await session.get(Consent, "TRX-1")).requested_at,
+                    status=ConsentStatus.PENDIENTE,
+                    is_deleted=0,
+                )
+            )
         target = "TRX-2"
     if setup == "answered":
         token = whatsapp_sender.calls[-1]["token"]
@@ -86,6 +104,21 @@ async def test_refuses_transactions_without_a_usable_link(
 
     with pytest.raises(issue_local_link.IssueLinkError, match=re.escape(message)):
         await issue_local_link.issue_link(target)
+
+
+async def test_answered_transaction_resent_by_kizuna_gets_a_token(
+    api_client: httpx.AsyncClient, whatsapp_sender: RecordingWhatsAppSender
+) -> None:
+    # Spec v1.11: el reenvío del mismo IdentifierId crea un enlace nuevo aunque el registro ya tenga respuesta.
+    await register(api_client)
+    await api_client.post(
+        f"/api/v1/public/consent-links/{whatsapp_sender.calls[-1]['token']}/submit",
+        json={"personalDataConsent": True, "marketingConsentYMDP": False, "marketingConsentDEALER": False},
+    )
+    await register(api_client)
+
+    token = await issue_local_link.issue_link("TRX-1")
+    assert await link_status(api_client, token) == "VALID"
 
 
 async def test_refuses_to_run_in_production(

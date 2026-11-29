@@ -1,7 +1,10 @@
 """Outbox de notificaciones a KIZUNA (kizuna_notifications) y envío con reintentos (M5).
 
-- Cada ID de transacción respondido (el principal y cada copia vinculada, RN-04) tiene su propia notificación, con
-  su propio transaction_id y reintentos independientes.
+- Cada respuesta del cliente tiene su propia notificación, con reintentos independientes. Desde la spec v1.11 una
+  transacción puede responderse más de una vez (cada reenvío de KIZUNA, RN-04, envía un enlace nuevo): al crear la
+  notificación de una respuesta nueva, las anteriores de esa transacción que aún no se enviaron (PENDIENTE o FALLIDO)
+  quedan FALLIDO con last_error "Reemplazada por una respuesta más reciente ..." (SUPERSEDED_ERROR), para que KIZUNA
+  no reciba una respuesta vieja después de la nueva. Un envío en curso se detiene en su próximo intento.
 - La notificación se crea PENDIENTE en la misma transacción que la respuesta, y el envío se dispara después del
   commit (BackgroundTasks): si KIZUNA no responde, la respuesta del cliente ya quedó registrada.
 - 1 intento + KIZUNA_CALLBACK_MAX_RETRIES reintentos, con KIZUNA_CALLBACK_BACKOFF_SECONDS de espera antes de cada
@@ -30,12 +33,17 @@ from typing import Annotated
 
 import httpx
 from fastapi import Depends
-from sqlalchemy import or_, select, update
+from sqlalchemy import func, literal, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings, get_settings
 from app.db.session import get_session_factory
-from app.integrations.kizuna_client import KizunaClient, build_kizuna_payload, is_known_success_status
+from app.integrations.kizuna_client import (
+    KizunaClient,
+    KizunaSendResult,
+    build_kizuna_payload,
+    is_known_success_status,
+)
 from app.integrations.kizuna_oauth import KizunaTokenProvider
 from app.models import Consent, KizunaNotification, NotificationStatus
 
@@ -46,11 +54,40 @@ Sleep = Callable[[float], Awaitable[None]]
 # Envíos simultáneos en el reproceso al arrancar (para no saturar a KIZUNA ni el pool de conexiones).
 REPROCESS_CONCURRENCY = 10
 
+# last_error de una notificación que no se envió porque el cliente volvió a responder (spec v1.11). El reenvío manual
+# de las FALLIDO (guía de despliegue, F.6) las excluye por este prefijo.
+SUPERSEDED_ERROR = "Reemplazada por una respuesta más reciente"
+
+
+def is_superseded(notification: KizunaNotification) -> bool:
+    return notification.status == NotificationStatus.FALLIDO and (notification.last_error or "").startswith(
+        SUPERSEDED_ERROR
+    )
+
 
 async def enqueue_notifications(
     session: AsyncSession, consents: Sequence[Consent], *, settings: Settings
 ) -> list[uuid.UUID]:
-    """Crea una notificación PENDIENTE por registro y devuelve sus IDs (para dispararlas después del commit)."""
+    """Crea una notificación PENDIENTE por registro y devuelve sus IDs (para dispararlas después del commit).
+
+    Antes, las notificaciones anteriores de esas transacciones que aún no se enviaron quedan reemplazadas (FALLIDO con
+    SUPERSEDED_ERROR, conservando el error anterior entre paréntesis).
+    """
+    await session.execute(
+        update(KizunaNotification)
+        .where(
+            KizunaNotification.transaction_id.in_([consent.transaction_id for consent in consents]),
+            KizunaNotification.status.in_([NotificationStatus.PENDIENTE, NotificationStatus.FALLIDO]),
+            func.coalesce(KizunaNotification.last_error, "").not_like(f"{SUPERSEDED_ERROR}%"),
+        )
+        .values(
+            status=NotificationStatus.FALLIDO,
+            # "||" con NULL da NULL: sin error anterior queda solo el texto de reemplazo.
+            last_error=literal(SUPERSEDED_ERROR)
+            + func.coalesce(literal(" (antes: ") + KizunaNotification.last_error + literal(")"), ""),
+        )
+        .execution_options(synchronize_session=False)
+    )
     notifications = [
         KizunaNotification(
             transaction_id=consent.transaction_id,
@@ -205,6 +242,11 @@ class KizunaNotifier:
             }
             while True:
                 result = await client.send(notification.target_url, notification.payload)
+                # Relee la fila bloqueada: una respuesta más reciente del cliente pudo reemplazarla durante el envío
+                # o la espera (spec v1.11).
+                await session.refresh(notification, with_for_update=True)
+                if notification.status != NotificationStatus.PENDIENTE:
+                    return await self._finish_superseded(session, notification, result, log_extra)
                 now = datetime.now(UTC)
                 notification.attempts += 1
                 notification.last_attempt_at = now
@@ -250,6 +292,38 @@ class KizunaNotifier:
                     extra={**attempt_extra, "retry_in_seconds": wait},
                 )
                 await self._sleep(wait)
+                # Antes del reintento: si mientras esperaba llegó una respuesta más reciente, no se reenvía.
+                await session.refresh(notification)
+                await session.commit()
+                if notification.status != NotificationStatus.PENDIENTE:
+                    logger.info("Notificación a KIZUNA reemplazada; no se reintenta", extra=log_extra)
+                    return notification.status
+
+    async def _finish_superseded(
+        self,
+        session: AsyncSession,
+        notification: KizunaNotification,
+        result: KizunaSendResult,
+        log_extra: dict[str, str],
+    ) -> NotificationStatus:
+        """La notificación fue reemplazada mientras se enviaba. Si KIZUNA la recibió igual queda ENVIADO (es lo que
+        pasó); si no, conserva el FALLIDO de reemplazo sin pisar su last_error.
+        """
+        if result.ok:
+            now = datetime.now(UTC)
+            notification.attempts += 1
+            notification.last_attempt_at = now
+            notification.last_http_status = result.http_status
+            notification.sent_at = now
+            notification.status = NotificationStatus.ENVIADO
+            if result.kizuna_status is not None:
+                notification.kizuna_status = result.kizuna_status
+        await session.commit()
+        logger.info(
+            "Notificación a KIZUNA reemplazada durante el envío",
+            extra={**log_extra, "http_status": result.http_status, "status": notification.status.value},
+        )
+        return notification.status
 
 
 @asynccontextmanager

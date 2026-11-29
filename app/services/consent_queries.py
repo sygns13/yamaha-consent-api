@@ -10,7 +10,7 @@ from app.schemas.consent import ConsentListQuery
 
 
 async def get_consent(session: AsyncSession, transaction_id: str) -> Consent | None:
-    """Por IdentifierId, exacto. Un ID nuevo absorbido por RN-04 no es un registro: devuelve None."""
+    """Por IdentifierId, exacto (también las copias vinculadas históricas, anteriores a la spec v1.11). None si no existe."""
     return await session.get(Consent, transaction_id)
 
 

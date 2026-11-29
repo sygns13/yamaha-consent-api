@@ -27,6 +27,7 @@ from app.integrations.kizuna_client import (
 from app.models import Consent, ConsentStatus, KizunaNotification, NotificationStatus
 from app.services.kizuna_notifications import (
     REPROCESS_CONCURRENCY,
+    SUPERSEDED_ERROR,
     KizunaNotifier,
     backoff_seconds,
     enqueue_notifications,
@@ -337,29 +338,33 @@ async def test_kizuna_failure_does_not_affect_the_customer_response(
     assert (await notifications(session_factory))["TRX-1"].status == NotificationStatus.FALLIDO
 
 
-# --- RN-04: una respuesta por cada ID de transacción ---
+# --- Una respuesta por cada IdentifierId; varias respuestas de uno mismo (RN-04, spec v1.11) ---
 
 
-async def test_each_transaction_id_gets_its_own_callback(
+async def test_each_transaction_id_of_a_customer_gets_its_own_callback(
     api_client: httpx.AsyncClient,
     whatsapp_sender: RecordingWhatsAppSender,
     session_factory: Sessions,
     use_transport: Callable,
     mock_state: kizuna_mock.MockState,
 ) -> None:
-    await register(api_client, whatsapp_sender)
-    token = whatsapp_sender.calls[-1]["token"]
-    await register(api_client, whatsapp_sender, IdentifierId="TRX-2")
-    await register(api_client, whatsapp_sender, IdentifierId="TRX-3")
-    await submit(api_client, token, ACCEPT)
+    # Mismo cliente + Dealer, tres IdentifierId: tres registros independientes, cada uno con su enlace.
+    tokens = {}
+    for tid in ("TRX-1", "TRX-2", "TRX-3"):
+        assert (await register(api_client, whatsapp_sender, IdentifierId=tid)).status_code == 201
+        tokens[tid] = whatsapp_sender.calls[-1]["token"]
+    await submit(api_client, tokens["TRX-1"], ACCEPT)
+    await submit(api_client, tokens["TRX-3"], REJECT)
 
-    received_ids = sorted(item["payload"]["identifierId"] for item in mock_state.received)
-    assert received_ids == ["TRX-1", "TRX-2", "TRX-3"]
-    assert {item["payload"]["personalDataConsent"] for item in mock_state.received} == {True}
+    received = {item["payload"]["identifierId"]: item["payload"] for item in mock_state.received}
+    assert sorted(received) == ["TRX-1", "TRX-3"]
+    assert (received["TRX-1"]["personalDataConsent"], received["TRX-3"]["personalDataConsent"]) == (
+        True,
+        False,
+    )
     stored = await notifications(session_factory)
     assert {tid: n.status for tid, n in stored.items()} == {
         "TRX-1": NotificationStatus.ENVIADO,
-        "TRX-2": NotificationStatus.ENVIADO,
         "TRX-3": NotificationStatus.ENVIADO,
     }
 
@@ -376,44 +381,16 @@ async def test_retries_are_independent_per_transaction_id(
         return httpx.Response(500 if failing else 200)
 
     use_transport(httpx.MockTransport(handler))
-    await register(api_client, whatsapp_sender)
-    token = whatsapp_sender.calls[-1]["token"]
-    await register(api_client, whatsapp_sender, IdentifierId="TRX-2")
-    await submit(api_client, token, ACCEPT)
+    for tid in ("TRX-1", "TRX-2"):
+        await register(api_client, whatsapp_sender, IdentifierId=tid)
+        await submit(api_client, whatsapp_sender.calls[-1]["token"], ACCEPT)
 
     stored = await notifications(session_factory)
     assert (stored["TRX-1"].status, stored["TRX-1"].attempts) == (NotificationStatus.ENVIADO, 1)
     assert (stored["TRX-2"].status, stored["TRX-2"].attempts) == (NotificationStatus.FALLIDO, 4)
 
 
-async def test_copy_born_answered_is_notified_by_post_consents(
-    api_client: httpx.AsyncClient,
-    whatsapp_sender: RecordingWhatsAppSender,
-    session_factory: Sessions,
-    use_transport: Callable,
-    mock_state: kizuna_mock.MockState,
-) -> None:
-    await answered(api_client, whatsapp_sender, ACCEPT)
-    response = await register(api_client, whatsapp_sender, IdentifierId="TRX-2")
-    assert response.status_code == 200
-    assert response.json()["status"] == "ACEPTADO"
-
-    # KIZUNA recibe la respuesta del ID nuevo aunque el cliente no vuelva a responder, con su propio ID.
-    stored = await notifications(session_factory)
-    assert stored["TRX-2"].status == NotificationStatus.ENVIADO
-    primary = await get_consent(session_factory, "TRX-1")
-    copy_payload = next(i["payload"] for i in mock_state.received if i["payload"]["identifierId"] == "TRX-2")
-    assert (
-        copy_payload["personalDataConsent"],
-        copy_payload["marketingConsentYMDP"],
-        copy_payload["marketingConsentDealer"],
-    ) == (True, False, True)
-    assert copy_payload["consentDateTime"] == primary.responded_at.astimezone(LIMA).isoformat(
-        timespec="seconds"
-    )
-
-
-async def test_pending_copy_is_not_notified_on_creation(
+async def test_registering_is_never_notified(
     api_client: httpx.AsyncClient,
     whatsapp_sender: RecordingWhatsAppSender,
     session_factory: Sessions,
@@ -422,21 +399,123 @@ async def test_pending_copy_is_not_notified_on_creation(
 ) -> None:
     await register(api_client, whatsapp_sender)
     await register(api_client, whatsapp_sender, IdentifierId="TRX-2")
-    # Todavía no hay respuesta: la copia se notifica cuando el cliente conteste (paso 7 y 8 del submit).
-    assert await count(session_factory, KizunaNotification) == 0
-    assert mock_state.total_requests == 0
+    await answered(api_client, whatsapp_sender, ACCEPT)  # reenvío de TRX-1 y respuesta
+    await register(api_client, whatsapp_sender)  # otro reenvío, todavía sin respuesta
+    # Solo la respuesta del cliente crea notificaciones (M4); un alta o un reenvío no.
+    assert await count(session_factory, KizunaNotification) == 1
+    assert mock_state.total_requests == 1
 
 
-async def test_resending_the_same_transaction_is_not_notified(
+async def test_a_new_answer_of_the_same_transaction_is_notified_again(
+    api_client: httpx.AsyncClient,
+    whatsapp_sender: RecordingWhatsAppSender,
+    session_factory: Sessions,
+    use_transport: Callable,
+    mock_state: kizuna_mock.MockState,
+) -> None:
+    await answered(api_client, whatsapp_sender, ACCEPT)
+    # KIZUNA reenvía el mismo IdentifierId y el cliente vuelve a responder con el enlace nuevo.
+    await answered(api_client, whatsapp_sender, REJECT)
+
+    assert [item["payload"]["identifierId"] for item in mock_state.received] == ["TRX-1", "TRX-1"]
+    assert [item["payload"]["personalDataConsent"] for item in mock_state.received] == [True, False]
+    rows = await all_rows(session_factory, KizunaNotification)
+    assert [n.status for n in rows] == [NotificationStatus.ENVIADO, NotificationStatus.ENVIADO]
+
+
+async def test_an_unsent_notification_is_superseded_by_a_newer_answer(
+    api_client: httpx.AsyncClient,
+    whatsapp_sender: RecordingWhatsAppSender,
+    session_factory: Sessions,
+    test_settings: Settings,
+    make_notifier: Callable[..., KizunaNotifier],
+    use_transport: Callable,
+    mock_state: kizuna_mock.MockState,
+) -> None:
+    # Con el envío apagado la primera respuesta queda PENDIENTE; el cliente vuelve a responder tras un reenvío.
+    test_settings.kizuna_callback_enabled = False
+    await answered(api_client, whatsapp_sender, ACCEPT)
+    await answered(api_client, whatsapp_sender, REJECT)
+
+    old, new = sorted(await all_rows(session_factory, KizunaNotification), key=lambda n: n.created_at)
+    assert (old.status, old.last_error) == (NotificationStatus.FALLIDO, SUPERSEDED_ERROR)
+    assert new.status == NotificationStatus.PENDIENTE
+
+    # Al encender el envío, el reproceso solo manda la respuesta vigente.
+    test_settings.kizuna_callback_enabled = True
+    assert await make_notifier().reprocess_pending() == 1
+    assert [item["payload"]["personalDataConsent"] for item in mock_state.received] == [False]
+
+
+async def test_a_failed_notification_is_superseded_and_keeps_its_error(
     api_client: httpx.AsyncClient,
     whatsapp_sender: RecordingWhatsAppSender,
     session_factory: Sessions,
     use_transport: Callable,
 ) -> None:
+    # Un 404 sin cuerpo de KIZUNA (API no publicado): FALLIDO, que el reenvío manual (F.6) podría reintentar.
+    use_transport(sequence_transport([404]))
     await answered(api_client, whatsapp_sender, ACCEPT)
-    await register(api_client, whatsapp_sender, phone="911222333")
-    # Solo la notificación del submit; el reenvío del mismo ID (RN-04, paso 2) no crea otra.
-    assert await count(session_factory, KizunaNotification) == 1
+    (failed,) = await all_rows(session_factory, KizunaNotification)
+    assert (failed.status, failed.last_http_status) == (NotificationStatus.FALLIDO, 404)
+    previous_error = failed.last_error
+
+    use_transport(sequence_transport([200]))
+    await answered(api_client, whatsapp_sender, REJECT)
+
+    old, new = sorted(await all_rows(session_factory, KizunaNotification), key=lambda n: n.created_at)
+    assert old.status == NotificationStatus.FALLIDO
+    assert old.last_error == f"{SUPERSEDED_ERROR} (antes: {previous_error})"
+    assert old.last_http_status == 404
+    assert new.status == NotificationStatus.ENVIADO
+
+
+async def test_a_notification_superseded_while_waiting_to_retry_is_not_resent(
+    session_factory: Sessions, test_settings: Settings
+) -> None:
+    notification_id = await create_notification(session_factory, test_settings)
+    seen: list[httpx.Request] = []
+
+    async def supersede_while_waiting(_seconds: float) -> None:
+        # Mientras espera el reintento, el cliente vuelve a responder (M4 crea la notificación nueva).
+        async with session_factory.begin() as session:
+            consent = await session.get(Consent, "TRX-1")
+            await enqueue_notifications(session, [consent], settings=test_settings)
+
+    notifier = KizunaNotifier(
+        test_settings,
+        session_factory,
+        transport=sequence_transport([500], seen),
+        sleep=supersede_while_waiting,
+    )
+    await notifier.dispatch([notification_id])
+
+    assert len(seen) == 1
+    async with session_factory() as session:
+        old = await session.get(KizunaNotification, notification_id)
+    assert (old.status, old.attempts) == (NotificationStatus.FALLIDO, 1)
+    assert old.last_error.startswith(SUPERSEDED_ERROR)
+
+
+async def test_a_notification_superseded_during_a_successful_send_is_marked_sent(
+    session_factory: Sessions, test_settings: Settings
+) -> None:
+    notification_id = await create_notification(session_factory, test_settings)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        # La respuesta nueva llega mientras KIZUNA procesa esta; KIZUNA igual la recibió.
+        async with session_factory.begin() as session:
+            consent = await session.get(Consent, "TRX-1")
+            await enqueue_notifications(session, [consent], settings=test_settings)
+        return httpx.Response(200, json={"Received": True, "Status": "Accepted"})
+
+    notifier = KizunaNotifier(test_settings, session_factory, transport=httpx.MockTransport(handler))
+    await notifier.dispatch([notification_id])
+
+    async with session_factory() as session:
+        old = await session.get(KizunaNotification, notification_id)
+    assert (old.status, old.attempts, old.kizuna_status) == (NotificationStatus.ENVIADO, 1, "Accepted")
+    assert old.sent_at is not None
 
 
 # --- Reintentos: qué se reintenta y qué no ---

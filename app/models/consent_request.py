@@ -16,9 +16,10 @@ class ConsentRequest(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __tablename__ = "consent_requests"
     __table_args__ = (CheckConstraint("action IN ('CREATED', 'UPDATED')", name="action_valid"),)
 
-    # ID recibido en la solicitud. En RN-04 puede ser un ID nuevo que no existe en consents.
+    # ID recibido en la solicitud. Hasta la spec v1.10, en RN-04 con un ID nuevo era el de la copia vinculada y
+    # consent_transaction_id el del registro principal; desde la v1.11 los dos coinciden.
     transaction_id: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
-    # Registro afectado (el creado o el registro activo actualizado).
+    # Registro afectado (el creado o el reenviado).
     consent_transaction_id: Mapped[str] = mapped_column(
         String(100), ForeignKey("consents.transaction_id"), nullable=False, index=True
     )

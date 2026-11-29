@@ -1,5 +1,4 @@
 from app.schemas.consent import (
-    ConsentConflictResponse,
     ConsentCreateRequest,
     ConsentCreateResponse,
     ConsentDetail,
@@ -9,7 +8,6 @@ from app.schemas.consent import (
 )
 
 __all__ = [
-    "ConsentConflictResponse",
     "ConsentCreateRequest",
     "ConsentCreateResponse",
     "ConsentDetail",

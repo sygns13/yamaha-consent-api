@@ -1,22 +1,29 @@
-"""Recepción de conformidades desde KIZUNA (M2, sección 2.3): RN-03, RN-04 y RN-05.
+"""Recepción de conformidades desde KIZUNA (M2, sección 2.3): RN-03, RN-04 y RN-05 (spec v1.11).
 
-Todo ocurre en una sola transacción de base de datos, serializada por cliente (customer_id) + Dealer (dealer_code) con advisory locks de
-PostgreSQL (pg_advisory_xact_lock): un SELECT ... FOR UPDATE no basta porque en el caso CREATED todavía no existe
-ninguna fila que bloquear. El índice único parcial uq_consents_active_customer_dealer queda como red de seguridad.
+Cada solicitud sigue el flujo completo (enlace nuevo + WhatsApp), aunque el cliente + Dealer ya tenga otros
+registros (decisión del responsable del 29/11/2026: el servicio lo consume KIZUNA y, si reenvía, el cliente debe
+volver a recibir el mensaje):
 
-RN-04 con un ID de transacción nuevo: además de actualizar los datos del cliente en el registro principal, el ID
-nuevo se registra como copia vinculada (source_transaction_id) con las respuestas del principal, para que KIZUNA
-pueda consultarlo y reciba una respuesta final por cada ID.
+- IdentifierId nuevo → registro nuevo, independiente de los anteriores del mismo cliente + Dealer (201 CREATED). Los
+  registros anteriores no se tocan y sus enlaces siguen vigentes.
+- Mismo IdentifierId (reenvío, RN-04) → se actualizan los datos del cliente y se envía un WhatsApp con un enlace
+  nuevo (200 UPDATED). Los enlaces anteriores de esa transacción siguen vigentes hasta que el cliente responda con
+  alguno (M4 invalida los demás). Si el registro estaba respondido conserva su respuesta hasta la nueva; si estaba
+  rechazado (NO_ACEPTADO, RN-01) se reactiva como PENDIENTE.
+
+Ya no se crean copias vinculadas (source_transaction_id): la columna queda solo con los datos históricos.
+
+Todo ocurre en una sola transacción, serializada por transaction_id con un advisory lock de PostgreSQL
+(pg_advisory_xact_lock): en el caso CREATED todavía no existe la fila que habría que bloquear.
 """
 
 import enum
 import hashlib
 import logging
-import uuid
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select, text
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
@@ -32,7 +39,6 @@ from app.models import (
     WhatsappStatus,
 )
 from app.schemas.consent import ConsentRequestData
-from app.services.kizuna_notifications import enqueue_notifications
 from app.utils.tokens import generate_link_token
 
 logger = logging.getLogger(__name__)
@@ -46,29 +52,10 @@ class RegistrationResult(enum.StrEnum):
 @dataclass(frozen=True)
 class RegistrationOutcome:
     result: RegistrationResult
-    # Registro creado o actualizado. En RN-04 con un ID nuevo es el registro principal activo previo.
+    # Registro creado (CREATED) o reenviado (UPDATED): siempre el del IdentifierId recibido.
     consent: Consent
-    # Solo en CREATED.
-    whatsapp: WhatsappMessage | None = None
-    # Solo en RN-04 con un ID nuevo: el registro creado para ese ID, vinculado a `consent`.
-    linked_copy: Consent | None = None
-    # Notificaciones a KIZUNA creadas en la transacción (copia que nace con respuesta): se disparan después del
-    # commit.
-    notification_ids: list[uuid.UUID] = field(default_factory=list)
-
-
-class TransactionAlreadyRejectedError(Exception):
-    """El transaction_id ya existe y está borrado lógicamente (NO_ACEPTADO): 409, sin modificar nada.
-
-    Guarda copias de los valores y no el objeto ORM: al salir con la excepción la transacción hace rollback y el
-    objeto queda expirado (leerlo después intentaría ir a la base fuera de contexto).
-    """
-
-    def __init__(self, consent: Consent) -> None:
-        super().__init__(consent.transaction_id)
-        self.transaction_id = consent.transaction_id
-        self.status = consent.status
-        self.is_deleted = consent.is_deleted
+    # El WhatsApp del enlace nuevo: en CREATED y en UPDATED.
+    whatsapp: WhatsappMessage
 
 
 async def register_consent(
@@ -83,50 +70,15 @@ async def register_consent(
         # requestDateTime es opcional: sin él vale la hora del sistema al recibir la solicitud.
         request = request.model_copy(update={"requested_at": datetime.now(UTC)})
     async with session.begin():
-        # Siempre en este orden (transacción → cliente) para que dos peticiones no se bloqueen mutuamente.
         await _advisory_lock(session, "transaction", request.transaction_id)
-        await _advisory_lock(session, "customer", request.customer_id, request.dealer_code)
 
-        # Paso 2: reenvío de la misma transacción.
+        # Paso 2: reenvío de la misma transacción (RN-04). FOR UPDATE: si en paralelo el cliente está respondiendo
+        # (M4), se espera a que termine.
         existing = await session.get(Consent, request.transaction_id, with_for_update=True)
         if existing is not None:
-            if existing.is_deleted == 1:
-                raise TransactionAlreadyRejectedError(existing)
-            if (existing.customer_id, existing.dealer_code) != (request.customer_id, request.dealer_code):
-                # Se actualizan solo los datos del cliente (RN-04); customerId y dealerCode del registro se conservan.
-                logger.warning(
-                    "Reenvío de una transacción con customerId o dealerCode distintos: se conservan los del registro",
-                    extra={"transaction_id": request.transaction_id},
-                )
-            return _update_customer_data(session, existing, request)
+            return await _resend(session, existing, request, sender=sender, settings=settings)
 
-        # Pasos 3 y 4: registro PRINCIPAL activo del mismo cliente + Dealer (RN-04 con un ID nuevo). Las copias
-        # vinculadas no cuentan: no tienen enlace ni WhatsApp, el cliente responde en el principal.
-        # FOR UPDATE: si en paralelo el cliente está respondiendo en el principal (M4), se espera a que termine y
-        # se copia la respuesta ya registrada (y si fue un rechazo, deja de ser activo y se crea uno nuevo: RN-05).
-        active = await session.scalar(
-            select(Consent)
-            .where(
-                Consent.customer_id == request.customer_id,
-                Consent.dealer_code == request.dealer_code,
-                Consent.is_deleted == 0,
-                Consent.source_transaction_id.is_(None),
-            )
-            .order_by(Consent.created_at.desc())
-            .limit(1)
-            .with_for_update()
-        )
-        if active is not None:
-            outcome = _update_customer_data(session, active, request)
-            copy = await _create_linked_copy(session, active, request)
-            # Copia que nace con respuesta (principal ya ACEPTADO): KIZUNA recibe también la respuesta final de este
-            # ID, aunque el cliente no vuelva a responder (M5).
-            notification_ids = []
-            if copy.status != ConsentStatus.PENDIENTE:
-                notification_ids = await enqueue_notifications(session, [copy], settings=settings)
-            return replace(outcome, linked_copy=copy, notification_ids=notification_ids)
-
-        # Paso 5: no hay registro activo (nunca existió, RN-03 con otro Dealer, o RN-05 tras un rechazo).
+        # Paso 3: IdentifierId nuevo (también RN-03 con otro Dealer y RN-05 tras un rechazo).
         return await _create(session, request, sender=sender, settings=settings)
 
 
@@ -137,14 +89,24 @@ async def _advisory_lock(session: AsyncSession, namespace: str, *parts: str) -> 
     await session.execute(text("SELECT pg_advisory_xact_lock(CAST(:key AS bigint))"), {"key": key})
 
 
-def _update_customer_data(
-    session: AsyncSession, consent: Consent, request: ConsentRequestData
+async def _resend(
+    session: AsyncSession,
+    consent: Consent,
+    request: ConsentRequestData,
+    *,
+    sender: WhatsAppSender,
+    settings: Settings,
 ) -> RegistrationOutcome:
-    """RN-04: actualiza nombre, teléfono, correo, nombre del Dealer e información adicional.
+    """RN-04: actualiza los datos del cliente y envía un WhatsApp con un enlace nuevo.
 
-    No toca las conformidades ni envía WhatsApp. Correo y nombre del Dealer son opcionales: si KIZUNA no los envía
-    (o el correo es inválido) se conserva el valor anterior.
+    Correo y nombre del Dealer son opcionales: si KIZUNA no los envía (o el correo es inválido) se conserva el valor
+    anterior. customerId y dealerCode del registro no cambian.
     """
+    if (consent.customer_id, consent.dealer_code) != (request.customer_id, request.dealer_code):
+        logger.warning(
+            "Reenvío de una transacción con customerId o dealerCode distintos: se conservan los del registro",
+            extra={"transaction_id": request.transaction_id},
+        )
     consent.full_name = request.full_name
     consent.phone = request.phone
     if request.email is not None:
@@ -154,6 +116,20 @@ def _update_customer_data(
     # Si KIZUNA no envía additional_info se conserva el valor anterior; si lo envía (incluso null), se reemplaza.
     if "additional_info" in request.model_fields_set:
         consent.additional_info = request.additional_info
+
+    previous_status = consent.status
+    if consent.is_deleted == 1:
+        # Estaba rechazado (RN-01): se reactiva como PENDIENTE hasta la nueva respuesta. El rechazo anterior queda en
+        # la evidencia y en su notificación a KIZUNA.
+        consent.status = ConsentStatus.PENDIENTE
+        consent.is_deleted = 0
+        consent.deleted_at = None
+        consent.consent_personal_data = None
+        consent.consent_marketing_yamaha = None
+        consent.consent_marketing_dealer = None
+        consent.responded_at = None
+    # Un registro ACEPTADO conserva su respuesta hasta que el cliente vuelva a responder.
+
     session.add(
         ConsentRequest(
             transaction_id=request.transaction_id,
@@ -161,55 +137,19 @@ def _update_customer_data(
             action=ACTION_UPDATED,
         )
     )
+    message = await _issue_link_and_send(session, consent, sender=sender, settings=settings)
     logger.info(
-        "Solicitud de KIZUNA: datos del cliente actualizados (RN-04)",
+        "Solicitud de KIZUNA: reenvío de la transacción (RN-04), enlace y WhatsApp nuevos",
         extra={
-            "transaction_id": request.transaction_id,
-            "affected_transaction_id": consent.transaction_id,
+            "transaction_id": consent.transaction_id,
             "result": RegistrationResult.UPDATED.value,
+            "previous_status": previous_status.value,
+            "status": consent.status.value,
+            "whatsapp_status": message.status.value,
+            "whatsapp_error_code": message.error_code,
         },
     )
-    return RegistrationOutcome(result=RegistrationResult.UPDATED, consent=consent)
-
-
-async def _create_linked_copy(
-    session: AsyncSession, primary: Consent, request: ConsentRequestData
-) -> Consent:
-    """Registra el ID nuevo como copia del registro principal (RN-04). Sin enlace ni WhatsApp.
-
-    Copia el estado y las respuestas del principal tal como están: si el cliente ya respondió, la copia nace con esa
-    respuesta; si está PENDIENTE, la copia también, y recibirá la respuesta cuando el cliente conteste en el
-    principal (M4).
-    """
-    copy = Consent(
-        transaction_id=request.transaction_id,
-        source_transaction_id=primary.transaction_id,
-        customer_id=primary.customer_id,
-        dealer_code=primary.dealer_code,
-        dealer_name=primary.dealer_name,
-        full_name=request.full_name,
-        phone=request.phone,
-        email=primary.email,
-        requested_at=request.requested_at,
-        additional_info=request.additional_info,
-        status=primary.status,
-        consent_personal_data=primary.consent_personal_data,
-        consent_marketing_yamaha=primary.consent_marketing_yamaha,
-        consent_marketing_dealer=primary.consent_marketing_dealer,
-        responded_at=primary.responded_at,
-        is_deleted=0,
-    )
-    session.add(copy)
-    await session.flush()
-    logger.info(
-        "Solicitud de KIZUNA: ID nuevo registrado como copia vinculada (RN-04)",
-        extra={
-            "transaction_id": copy.transaction_id,
-            "source_transaction_id": primary.transaction_id,
-            "status": copy.status.value,
-        },
-    )
-    return copy
+    return RegistrationOutcome(result=RegistrationResult.UPDATED, consent=consent, whatsapp=message)
 
 
 async def _create(
@@ -242,7 +182,23 @@ async def _create(
             action=ACTION_CREATED,
         )
     )
+    message = await _issue_link_and_send(session, consent, sender=sender, settings=settings)
+    logger.info(
+        "Solicitud de KIZUNA: registro creado",
+        extra={
+            "transaction_id": consent.transaction_id,
+            "result": RegistrationResult.CREATED.value,
+            "whatsapp_status": message.status.value,
+            "whatsapp_error_code": message.error_code,
+        },
+    )
+    return RegistrationOutcome(result=RegistrationResult.CREATED, consent=consent, whatsapp=message)
 
+
+async def _issue_link_and_send(
+    session: AsyncSession, consent: Consent, *, sender: WhatsAppSender, settings: Settings
+) -> WhatsappMessage:
+    """Crea un enlace nuevo (token nuevo, solo se guarda su hash) y envía el WhatsApp al teléfono del registro."""
     token, token_hash = generate_link_token()
     now = datetime.now(UTC)
     link = ConsentLink(
@@ -269,26 +225,16 @@ async def _create(
     )
     session.add(message)
     await session.flush()
-
-    logger.info(
-        "Solicitud de KIZUNA: registro creado",
-        extra={
-            "transaction_id": consent.transaction_id,
-            "result": RegistrationResult.CREATED.value,
-            "whatsapp_status": result.status.value,
-            "whatsapp_error_code": result.error_code,
-        },
-    )
-    return RegistrationOutcome(result=RegistrationResult.CREATED, consent=consent, whatsapp=message)
+    return message
 
 
 async def _send_whatsapp(
     sender: WhatsAppSender, *, to: str, token: str, transaction_id: str
 ) -> WhatsAppSendResult:
-    """Un fallo del envío nunca anula el registro (paso 6): queda como `failed` en whatsapp_messages."""
+    """Un fallo del envío nunca anula el registro (paso 4): queda como `failed` en whatsapp_messages."""
     try:
         return await sender.send_consent_link(to=to, token=token, transaction_id=transaction_id)
-    except Exception as exc:  # noqa: BLE001 — paso 6: ningún error del envío puede anular el registro
+    except Exception as exc:  # noqa: BLE001 — paso 4: ningún error del envío puede anular el registro
         # Solo el tipo de error en el log: el mensaje podría incluir el teléfono.
         logger.error(
             "Error inesperado al enviar el WhatsApp",

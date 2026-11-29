@@ -152,7 +152,7 @@ async def test_get_is_exact_on_transaction_id(
     assert (await api_client.get(f"{URL}/TRX-000123%20")).status_code == 404
 
 
-async def test_get_new_transaction_id_from_rn04_returns_its_linked_copy(
+async def test_new_transaction_id_for_an_answered_customer_is_its_own_pending_record(
     api_client: httpx.AsyncClient, session_factory: Sessions
 ) -> None:
     await create(api_client, session_factory)
@@ -161,25 +161,23 @@ async def test_get_new_transaction_id_from_rn04_returns_its_linked_copy(
         URL,
         json={"_request": {**BODY, "IdentifierId": "TRX-000999", "requestDateTime": "2026-11-06T08:00:00Z"}},
     )
-    assert response.json()["affectedIdentifierId"] == "TRX-000123"
+    # Spec v1.11: registro independiente (antes, copia vinculada con las respuestas del principal).
+    assert response.json()["affectedIdentifierId"] == "TRX-000999"
     await update_consent(session_factory, "TRX-000999", created_at=datetime(2026, 11, 6, tzinfo=UTC))
 
-    # KIZUNA puede consultar con su propio ID: el registro tiene las respuestas que el cliente ya dio.
     response = await api_client.get(f"{URL}/TRX-000999")
     assert response.status_code == 200
     assert response.json() == detail(
         IdentifierId="TRX-000999",
-        status="ACEPTADO",
-        personalDataConsent=True,
-        marketingConsentYMDP=False,
-        marketingConsentDEALER=True,
-        consentDateTime="2026-11-05T10:20:11-05:00",
         requestDateTime="2026-11-06T03:00:00-05:00",
         createdAt="2026-11-05T19:00:00-05:00",
     )
+    assert (await api_client.get(f"{URL}/TRX-000123")).json()["status"] == "ACEPTADO"
 
 
-async def test_list_includes_linked_copies(api_client: httpx.AsyncClient, session_factory: Sessions) -> None:
+async def test_list_includes_every_transaction_of_the_customer(
+    api_client: httpx.AsyncClient, session_factory: Sessions
+) -> None:
     await create(api_client, session_factory)
     await api_client.post(URL, json={"_request": {**BODY, "IdentifierId": "TRX-000999"}})
     await update_consent(session_factory, "TRX-000999", created_at=datetime(2026, 11, 6, tzinfo=UTC))

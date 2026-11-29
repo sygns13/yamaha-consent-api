@@ -112,7 +112,8 @@ def test_upgrade_renames_only_unsent_payloads_and_downgrade_reverts(database_url
     before = _payloads(url)
     assert not _has_kizuna_status(url)
 
-    _alembic(url, "upgrade", "head")
+    # Hasta esta revisión (después vienen otras, p. ej. c3d8e1f0a9b2 de la spec v1.11).
+    _alembic(url, "upgrade", REVISION)
     assert _scalar(url, "SELECT version_num FROM alembic_version") == REVISION
     assert _has_kizuna_status(url)
     assert (
@@ -138,7 +139,8 @@ def test_upgrade_renames_only_unsent_payloads_and_downgrade_reverts(database_url
         == 0
     )
 
-    # La base migrada coincide con los modelos (alembic check).
+    # La base migrada hasta la head coincide con los modelos (alembic check).
+    _alembic(url, "upgrade", "head")
     command.check(_config_for(url))
 
     _alembic(url, "downgrade", PREVIOUS_HEAD)

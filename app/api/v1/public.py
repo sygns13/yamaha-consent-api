@@ -98,7 +98,7 @@ async def submit_consent_link(
         gone = LinkGoneResponse(detail=LINK_GONE[exc.link_status], link_status=exc.link_status.value)
         return JSONResponse(status_code=status.HTTP_410_GONE, content=gone.model_dump(by_alias=True))
 
-    # Paso 8 (M5): una respuesta a KIZUNA por cada ID de transacción, después del commit (submit_consent ya terminó
-    # su transacción) y después de responder al cliente.
+    # Paso 8 (M5): la respuesta a KIZUNA, después del commit (submit_consent ya terminó su transacción) y después de
+    # responder al cliente.
     background_tasks.add_task(notifier.dispatch, outcome.notification_ids)
     return ConsentSubmitResponse(status=outcome.status.value)

@@ -17,7 +17,7 @@ from sqlalchemy import select
 
 from app.core.config import get_settings
 from app.db.session import SessionLocal, engine
-from app.models import Consent, ConsentLink, ConsentStatus
+from app.models import Consent, ConsentLink
 from app.utils.tokens import generate_link_token
 
 
@@ -31,12 +31,13 @@ async def issue_link(transaction_id: str) -> str:
         if consent is None:
             raise IssueLinkError(f"No existe la transacción {transaction_id}")
         if consent.source_transaction_id is not None:
+            # Copias vinculadas históricas (hasta la spec v1.10): no tienen enlace.
             raise IssueLinkError(
                 f"{transaction_id} es una copia vinculada (sin enlace): use el principal "
                 f"{consent.source_transaction_id}"
             )
-        if consent.status != ConsentStatus.PENDIENTE:
-            raise IssueLinkError(f"{transaction_id} ya tiene respuesta ({consent.status.value})")
+        # Desde la spec v1.11 un registro ya respondido puede tener un enlace nuevo (reenvío de KIZUNA, RN-04): lo
+        # que cuenta es que su enlace más reciente siga sin usar.
         link = await session.scalar(
             select(ConsentLink)
             .where(ConsentLink.transaction_id == transaction_id)

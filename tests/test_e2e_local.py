@@ -117,6 +117,12 @@ class LocalFlow:
         assert len(by_id) == len(payloads), "KIZUNA recibió dos veces el mismo IdentifierId"
         return by_id
 
+    async def kizuna_received_all(self) -> list[dict[str, Any]]:
+        """Todos los payloads (Received=true) en orden de llegada: desde la spec v1.11 un mismo IdentifierId puede
+        responderse más de una vez (reenvío de KIZUNA, RN-04)."""
+        received = (await self.mock.get("/kizuna/received")).json()["received"]
+        return [item["payload"] for item in received]
+
     async def kizuna_queries(self, transaction_id: str) -> dict[str, Any]:
         response = await self.api.get(
             f"/api/v1/consents/{transaction_id}", headers={"X-API-Key": TEST_API_KEY}
@@ -228,54 +234,62 @@ async def test_rn01_all_unchecked(flow: LocalFlow) -> None:
     assert (await flow.notifications())["TRX-RN01-1"].status == NotificationStatus.ENVIADO
 
 
-# --- RN-04: nuevo IdentifierId con un registro activo ---
+# --- RN-04 (spec v1.11): cada envío de KIZUNA sigue el flujo completo ---
 
 
-async def test_rn04_new_transaction_id_while_pending(flow: LocalFlow) -> None:
-    _, token = await flow.kizuna_sends("TRX-RN04-1")
+async def test_rn04_new_transaction_id_for_the_same_customer(flow: LocalFlow) -> None:
+    _, first_token = await flow.kizuna_sends("TRX-RN04-1")
 
-    # KIZUNA envía el mismo cliente y Dealer con otro ID: se actualizan los datos, sin WhatsApp ni enlace nuevos.
-    response, new_token = await flow.kizuna_sends("TRX-RN04-2", customerPhone="911 222 333")
-    assert response.status_code == 200
+    # KIZUNA envía el mismo cliente y Dealer con otro ID: registro, enlace y WhatsApp nuevos.
+    response, second_token = await flow.kizuna_sends("TRX-RN04-2", customerPhone="911 222 333")
+    assert response.status_code == 201
     body = response.json()
-    assert (body["result"], body["affectedIdentifierId"], body["status"], body["whatsapp"]) == (
-        "UPDATED",
-        "TRX-RN04-1",
+    assert (body["result"], body["affectedIdentifierId"], body["status"], body["whatsapp"]["status"]) == (
+        "CREATED",
+        "TRX-RN04-2",
         "PENDIENTE",
-        None,
+        "queued",
     )
-    assert new_token is None
-    assert len(flow.sender.calls) == 1
-    assert (await flow.kizuna_queries("TRX-RN04-2"))["status"] == "PENDIENTE"
+    assert second_token is not None and second_token != first_token
+    assert len(flow.sender.calls) == 2
     assert await flow.kizuna_received() == {}
 
-    # El cliente responde con el enlace original.
-    assert (await flow.customer_opens(token))["linkStatus"] == "VALID"
-    assert (await flow.customer_submits(token, ACCEPT)).json() == {"status": "ACEPTADO"}
+    # Los dos enlaces sirven: cada respuesta llega a KIZUNA con su propio ID.
+    assert (await flow.customer_opens(first_token))["linkStatus"] == "VALID"
+    assert (await flow.customer_submits(second_token, ACCEPT)).json() == {"status": "ACEPTADO"}
+    assert (await flow.customer_submits(first_token, REJECT_ALL)).json() == {"status": "NO_ACEPTADO"}
 
-    # KIZUNA recibe el callback con el ID anterior (registro existente) y, además, uno con el ID nuevo.
     callbacks = await flow.kizuna_received()
     assert sorted(callbacks) == ["TRX-RN04-1", "TRX-RN04-2"]
-    assert callback_checks(callbacks["TRX-RN04-1"]) == (True, False, True)
-    for transaction_id in ("TRX-RN04-1", "TRX-RN04-2"):
-        assert callback_checks(callbacks[transaction_id]) == callback_checks(callbacks["TRX-RN04-1"])
-        assert callbacks[transaction_id]["consentDateTime"] == callbacks["TRX-RN04-1"]["consentDateTime"]
-        assert (await flow.kizuna_queries(transaction_id))["status"] == "ACEPTADO"
+    assert callback_checks(callbacks["TRX-RN04-2"]) == (True, False, True)
+    assert callback_checks(callbacks["TRX-RN04-1"]) == (False, False, False)
+    assert (await flow.kizuna_queries("TRX-RN04-2"))["status"] == "ACEPTADO"
+    assert (await flow.kizuna_queries("TRX-RN04-1"))["status"] == "NO_ACEPTADO"
 
 
-async def test_rn04_new_transaction_id_after_acceptance(flow: LocalFlow) -> None:
-    _, token = await flow.kizuna_sends("TRX-RN04A-1")
-    await flow.customer_submits(token, ACCEPT)
+async def test_rn04_same_transaction_id_resent_after_acceptance(flow: LocalFlow) -> None:
+    _, first_token = await flow.kizuna_sends("TRX-RN04A-1")
+    await flow.customer_submits(first_token, ACCEPT)
     assert list(await flow.kizuna_received()) == ["TRX-RN04A-1"]
 
-    # El ID nuevo llega cuando el cliente ya aceptó: nace con su respuesta y KIZUNA la recibe sin otro submit.
-    response, new_token = await flow.kizuna_sends("TRX-RN04A-2")
-    assert (response.status_code, response.json()["status"], new_token) == (200, "ACEPTADO", None)
+    # KIZUNA reenvía el mismo ID: 200 UPDATED con WhatsApp y enlace nuevos; conserva la respuesta hasta la nueva.
+    response, second_token = await flow.kizuna_sends("TRX-RN04A-1")
+    assert (response.status_code, response.json()["result"], response.json()["status"]) == (
+        200,
+        "UPDATED",
+        "ACEPTADO",
+    )
+    assert response.json()["whatsapp"]["status"] == "queued"
+    assert second_token is not None and second_token != first_token
+    assert (await flow.customer_opens(first_token))["linkStatus"] == "USED"
+    assert (await flow.customer_opens(second_token))["linkStatus"] == "VALID"
 
-    callbacks = await flow.kizuna_received()
-    assert sorted(callbacks) == ["TRX-RN04A-1", "TRX-RN04A-2"]
-    assert callback_checks(callbacks["TRX-RN04A-2"]) == callback_checks(callbacks["TRX-RN04A-1"])
-    assert callbacks["TRX-RN04A-2"]["consentDateTime"] == callbacks["TRX-RN04A-1"]["consentDateTime"]
+    # El cliente vuelve a responder: KIZUNA recibe la respuesta nueva con el mismo ID.
+    assert (await flow.customer_submits(second_token, REJECT_ALL)).json() == {"status": "NO_ACEPTADO"}
+    payloads = await flow.kizuna_received_all()
+    assert [p["identifierId"] for p in payloads] == ["TRX-RN04A-1", "TRX-RN04A-1"]
+    assert [callback_checks(p) for p in payloads] == [(True, False, True), (False, False, False)]
+    assert (await flow.kizuna_queries("TRX-RN04A-1"))["status"] == "NO_ACEPTADO"
 
 
 # --- RN-05: nueva compra tras un rechazo ---

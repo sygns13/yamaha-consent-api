@@ -4,7 +4,7 @@
 |---|---|
 | Cliente | Yamaha – Perú |
 | Proveedor / Responsable técnico | Cristian Fernando Chávez Torres |
-| Versión del documento | 1.10 — 29/11/2026 (1.9 + la landing (M6) muestra solo dos checks con textos nuevos; solo el check 1 enlaza el "aviso de privacidad" (en negrita) y el check 3, del Dealer, se oculta y se envía siempre `false`; la intro dice "aviso de privacidad") · 1.9 — 29/11/2026 (1.8 + el pop-up de privacidad de la landing (M6) muestra el aviso de privacidad "Ficha de clientes" que entregó el responsable en Word, en lugar de la copia de la página oficial; `PRIVACY_POLICY_VERSION` pasa a `v2`) · 1.8 — 21/11/2026 (1.7 + la salida hacia KIZUNA (callback de M5) sigue la documentación de KIZUNA: Token API propio con password grant y Consent Response API, especificados en `INTEGRACION_KIZUNA_CONSENT_RESPONSE.spec.md`; cambian el payload del callback (`identifierId`, `marketingConsentDealer`), la respuesta esperada y el mock; `POST /api/v1/consents` acepta también `identifierId`; PENDIENTE-13 resuelto) · 1.7 — 19/11/2026 (1.6 + la entrada de KIZUNA pasa de Apigee a Cloud Run IAM, especificada en `INTEGRACION_KIZUNA_CLOUD_RUN_IAM.spec.md`; solo referencias) · 1.6 — 18/11/2026 (1.5 + autenticación OAuth 2.0 con KIZUNA en ambos sentidos, especificada en `INTEGRACION_KIZUNA_OAUTH2.spec.md`; incorpora las decisiones de la sección 11) |
+| Versión del documento | 1.11 — 29/11/2026 (1.10 + RN-04: cada solicitud de KIZUNA sigue el flujo completo. Un `IdentifierId` nuevo crea registro, enlace y WhatsApp aunque el cliente + Dealer tenga otros registros (sin copias vinculadas ni índice único de cliente + Dealer); el reenvío del mismo `IdentifierId` envía un WhatsApp con un enlace nuevo, también si fue rechazado (sin `409`), y la nueva respuesta reemplaza a la anterior; migración `c3d8e1f0a9b2`) · 1.10 — 29/11/2026 (1.9 + la landing (M6) muestra solo dos checks con textos nuevos; solo el check 1 enlaza el "aviso de privacidad" (en negrita) y el check 3, del Dealer, se oculta y se envía siempre `false`; la intro dice "aviso de privacidad") · 1.9 — 29/11/2026 (1.8 + el pop-up de privacidad de la landing (M6) muestra el aviso de privacidad "Ficha de clientes" que entregó el responsable en Word, en lugar de la copia de la página oficial; `PRIVACY_POLICY_VERSION` pasa a `v2`) · 1.8 — 21/11/2026 (1.7 + la salida hacia KIZUNA (callback de M5) sigue la documentación de KIZUNA: Token API propio con password grant y Consent Response API, especificados en `INTEGRACION_KIZUNA_CONSENT_RESPONSE.spec.md`; cambian el payload del callback (`identifierId`, `marketingConsentDealer`), la respuesta esperada y el mock; `POST /api/v1/consents` acepta también `identifierId`; PENDIENTE-13 resuelto) · 1.7 — 19/11/2026 (1.6 + la entrada de KIZUNA pasa de Apigee a Cloud Run IAM, especificada en `INTEGRACION_KIZUNA_CLOUD_RUN_IAM.spec.md`; solo referencias) · 1.6 — 18/11/2026 (1.5 + autenticación OAuth 2.0 con KIZUNA en ambos sentidos, especificada en `INTEGRACION_KIZUNA_OAUTH2.spec.md`; incorpora las decisiones de la sección 11) |
 | Nube | Google Cloud (proyecto provisto por Yamaha). **Base de datos, backend y landing se despliegan en Google Cloud** |
 | Stack | Python + FastAPI · PostgreSQL (Cloud SQL) · Astro · Twilio WhatsApp |
 | Ambiente | Solo Producción (desarrollo y pruebas en local) |
@@ -58,8 +58,8 @@ Plataforma para gestionar digitalmente las conformidades de tratamiento de datos
 | RN-01 | **Prevalece sobre el mockup.** El cliente **puede enviar sin marcar ningún check**. Si el check 1 (Tratamiento de Datos Personales) queda desmarcado, el estado final es **NO ACEPTADO**: se aplica **borrado lógico** (`is_deleted = 1`), se **anula el nombre del cliente** (el teléfono se conserva por trazabilidad) y no se conservan las respuestas de marketing. Se notifica a KIZUNA. | Backend (M4, M5) · Landing (M6) |
 | RN-02 | Conformidad vigente para el mismo Dealer. | **KIZUNA — no aplica a este desarrollo** |
 | RN-03 | La conformidad está asociada al Dealer. Un mismo cliente (`customerId`) con **otro Dealer** (`dealerCode`) genera un registro nuevo, un WhatsApp nuevo y un enlace nuevo. | Backend (M2) |
-| RN-04 | Si llega información de un cliente con un **registro activo** (`is_deleted = 0`) para el mismo Dealer, se **actualizan los datos del cliente** (nombre, teléfono, correo, nombre del Dealer, información adicional) en ese registro, **no** se reenvía el WhatsApp y sus conformidades se mantienen. Si llega con un **nuevo ID de transacción**, ese ID **se registra como copia vinculada** del registro activo (sin enlace ni WhatsApp) con las respuestas que el cliente ya dio; si el cliente aún no responde, la copia queda `PENDIENTE` y **recibe la respuesta** cuando el cliente conteste en el registro original. KIZUNA recibe **una respuesta final por cada ID de transacción**. | Backend (M2, M4, M5) |
-| RN-05 | **Nueva compra tras un rechazo:** si el único registro previo del cliente + Dealer está borrado lógicamente (NO ACEPTADO), se crea un **registro nuevo** con el nuevo ID de transacción y se envía un **nuevo WhatsApp** para que el cliente pueda aceptar. Por eso el cliente + Dealer **no es único**: la **PK es el ID de transacción**. | Backend (M2) |
+| RN-04 | **Cada solicitud de KIZUNA sigue el flujo completo** (v1.11, decisión del responsable del 29/11/2026: el servicio lo consume KIZUNA y, si reenvía, el cliente debe volver a recibir el mensaje). Un `IdentifierId` **nuevo** crea un registro, un enlace y un WhatsApp aunque el cliente ya tenga registros (activos, respondidos o rechazados) con el mismo Dealer; los anteriores no se tocan y sus enlaces siguen vigentes. Un **reenvío del mismo `IdentifierId`** actualiza los datos del cliente (nombre, teléfono, correo, nombre del Dealer, información adicional) y envía un **WhatsApp con un enlace nuevo**: si el registro estaba `ACEPTADO` conserva su respuesta hasta la nueva; si estaba `NO_ACEPTADO` se reactiva como `PENDIENTE`. Al responder con un enlace, los demás enlaces sin usar de esa transacción quedan usados; la nueva respuesta reemplaza a la anterior y KIZUNA recibe otro callback con el mismo `IdentifierId`. Hasta la v1.10 un ID nuevo con un registro activo se guardaba como copia vinculada, sin WhatsApp, y el reenvío del mismo ID no enviaba WhatsApp (`409` si estaba rechazado). | Backend (M2, M4, M5) |
+| RN-05 | **Nueva compra tras un rechazo:** con un `IdentifierId` nuevo se crea un **registro nuevo** y se envía un **nuevo WhatsApp** para que el cliente pueda aceptar (desde la v1.11 es un caso más de RN-04: no depende de los registros anteriores). Por eso el cliente + Dealer **no es único**: la **PK es el ID de transacción**. | Backend (M2) |
 
 ### 1.4 Diagramas y mockups de referencia
 
@@ -215,15 +215,13 @@ Plataforma para gestionar digitalmente las conformidades de tratamiento de datos
 | `responded_at` | timestamptz | sí | Fecha y hora de aceptación o rechazo |
 | `is_deleted` | smallint | no | `0` por defecto; `1` = borrado lógico. `CHECK (is_deleted IN (0,1))` |
 | `deleted_at` | timestamptz | sí | |
-| `source_transaction_id` | varchar(100) FK → consents | sí | Solo en **copias vinculadas** (RN-04 con un ID nuevo): registro principal del que copia las respuestas. Nulo en los registros principales. `CHECK (source_transaction_id <> transaction_id)` |
+| `source_transaction_id` | varchar(100) FK → consents | sí | **Histórico:** solo en las **copias vinculadas** creadas hasta la v1.10 (RN-04 con un ID nuevo): el registro principal del que copiaban las respuestas. Desde la v1.11 no se escribe. `CHECK (source_transaction_id <> transaction_id)` |
 | `created_at` / `updated_at` | timestamptz | no | |
 
 - **Sin restricción única** sobre `customer_id` + `dealer_code`: un mismo cliente puede tener varios registros con el mismo Dealer (RN-05).
 - **Índices:** `(customer_id, dealer_code, is_deleted)`, `status`, `created_at`, `source_transaction_id`.
-- **Dos clases de registro:**
-  - **Principal** (`source_transaction_id` nulo): tiene su enlace (`consent_links`) y su WhatsApp; el cliente responde en él.
-  - **Copia vinculada** (`source_transaction_id` con el ID del principal): se crea en RN-04 con un ID de transacción nuevo. No tiene enlace ni WhatsApp; copia el estado y las respuestas del principal.
-- **Registro activo** de un cliente + Dealer: el **principal** más reciente con `is_deleted = 0`. Se garantiza que haya **como máximo uno** con el índice único parcial `uq_consents_active_customer_dealer` `WHERE is_deleted = 0 AND source_transaction_id IS NULL`. Las copias vinculadas activas no cuentan.
+- **Copias vinculadas (histórico, hasta la v1.10):** con `source_transaction_id` con el ID del principal, sin enlace ni WhatsApp; copiaban el estado y las respuestas del principal. Desde la v1.11 ya no se crean; las existentes se conservan como están y se consultan igual que cualquier registro.
+- **Varios registros activos por cliente + Dealer** (v1.11): cada `IdentifierId` es un registro independiente. La migración `c3d8e1f0a9b2` quita el índice único parcial `uq_consents_active_customer_dealer` (hasta la v1.10, como máximo un principal activo por cliente + Dealer).
 
 ### Tabla `consent_requests` (historial de solicitudes recibidas desde KIZUNA)
 
@@ -307,7 +305,7 @@ Plataforma para gestionar digitalmente las conformidades de tratamiento de datos
 - `alembic upgrade head` crea todo el esquema en una base vacía; `alembic downgrade base` lo revierte.
 - `consents.transaction_id` es PK: insertar dos veces el mismo ID de transacción falla.
 - Se pueden insertar dos registros con el mismo cliente + Dealer si el anterior tiene `is_deleted = 1`.
-- Se pueden insertar copias vinculadas activas junto al registro principal activo; dos principales activos del mismo cliente + Dealer fallan.
+- Se pueden insertar varios registros activos del mismo cliente + Dealer (v1.11, migración `c3d8e1f0a9b2`); las copias vinculadas históricas siguen siendo filas válidas.
 - `is_deleted` rechaza valores distintos de 0 y 1.
 - La migración `b7c2d9e41f60` aplica el contrato de KIZUNA (v1.4): quita `document_type`, renombra `document_number` → `customer_id` y `dealer` → `dealer_code`, agrega `dealer_name`, `email` y `requested_at`, pasa a `false` el marketing nulo de los registros con respuesta y rearma el payload de las notificaciones `PENDIENTE`.
 
@@ -380,31 +378,24 @@ Un error de validación responde `422` con el detalle del campo: `{"detail": [{"
 - Obligatorios: `IdentifierId`, `customerId`, `customerName`, `customerPhone`, `dealerCode`. Opcionales: `customerEmail`, `dealerName`, `requestDateTime`, `additionalInfo`.
 - Sin `_request` → `422`.
 
-**Lógica** (en una transacción, bloqueando por cliente + Dealer para evitar duplicados concurrentes)
+**Lógica** (en una transacción, bloqueando por `transaction_id`)
 
-- **Bloqueo:** *advisory locks* de PostgreSQL (`pg_advisory_xact_lock`), que se liberan al terminar la transacción: uno por `transaction_id` y otro por `customer_id` + `dealer_code`, siempre en ese orden para evitar *deadlocks*. Un `SELECT ... FOR UPDATE` no alcanza, porque en el caso `CREATED` todavía no existe la fila que habría que bloquear. El índice único parcial de M1 queda como red de seguridad.
+- **Bloqueo:** *advisory lock* de PostgreSQL (`pg_advisory_xact_lock`) por `transaction_id`, que se libera al terminar la transacción: un `SELECT ... FOR UPDATE` no alcanza, porque en el caso `CREATED` todavía no existe la fila que habría que bloquear. En un reenvío, además, `SELECT ... FOR UPDATE` sobre el registro (si el cliente está respondiendo en paralelo, M4, se espera a que termine). Hasta la v1.10 había otro lock por cliente + Dealer, que ya no hace falta.
 - La lógica vive en `app/services/consents.py`; el router solo traduce el resultado a la respuesta HTTP.
 
 1. Validar y normalizar.
-2. **El `transaction_id` ya existe** (reenvío de la misma transacción) → **RN-04**: actualizar `full_name`, `phone`, `email` y `dealer_name` (estos dos solo si llegan) y `additional_info`, y registrar `consent_requests` (`UPDATED`). Sin enlace ni WhatsApp nuevos. Responder `200`.
-   - Si ese registro tiene `is_deleted = 1` → responder `409` con el estado actual, sin modificar nada **(propuesta)**. Cuerpo: `{"detail": "La transacción ya existe y fue rechazada (NO_ACEPTADO); no se modificó ningún dato", "IdentifierId": "...", "status": "NO_ACEPTADO", "isDeleted": 1}`.
+2. **El `transaction_id` ya existe** (reenvío de la misma transacción) → **RN-04**: actualizar `full_name`, `phone`, `email` y `dealer_name` (estos dos solo si llegan) y `additional_info`, registrar `consent_requests` (`UPDATED`), **crear un enlace nuevo y enviar el WhatsApp (M3)** al teléfono recibido. Responder `200`.
+   - Si estaba `NO_ACEPTADO` (`is_deleted = 1`) se **reactiva**: `status = PENDIENTE`, `is_deleted = 0`, `deleted_at`, los tres checks y `responded_at` en `null`, y el nombre de la solicitud. El rechazo anterior queda en `consent_evidence` y en su notificación. (Hasta la v1.10 respondía `409` sin modificar nada.)
+   - Si estaba `ACEPTADO` conserva su estado y sus respuestas hasta que el cliente vuelva a responder (M4).
+   - Los enlaces anteriores sin usar siguen vigentes hasta que el cliente responda con alguno (M4, paso 7).
    - Si el reenvío trae **otro `customerId` u otro `dealerCode`**, se conservan los del registro: solo se actualizan los datos del cliente, y se registra un log `WARNING`.
-3. Buscar el **registro activo** del cliente + Dealer (`customer_id` + `dealer_code`, `is_deleted = 0`, el más reciente).
-4. **Hay registro activo** (principal, pendiente o aceptado) → **RN-04**:
-   - Actualizar los datos del cliente en ese registro y registrar `consent_requests` (`UPDATED`, con el nuevo `transaction_id` y la referencia al registro principal). **No** se reenvía WhatsApp y **no** se tocan sus conformidades.
-   - **Registrar el nuevo ID como copia vinculada:** `consents` con el `transaction_id` recibido, `source_transaction_id` = ID del principal, `customer_id`, `dealer_code`, `dealer_name` y `email` del principal, nombre, teléfono, `requested_at` e información adicional de la solicitud, y **el estado, los tres checks y `responded_at` del principal tal como estén**. Sin enlace ni WhatsApp.
-     - Si el principal ya fue respondido (`ACEPTADO`), la copia nace con esas respuestas, y KIZUNA recibe también la respuesta final de la copia (M5).
-     - Si el principal está `PENDIENTE`, la copia también; recibe la respuesta cuando el cliente conteste en el principal (M4, paso 7).
-   - Responder `200` con `affectedIdentifierId` = ID del principal. Las búsquedas del registro activo usan el cliente + Dealer y solo consideran principales, así que varios IDs nuevos se vinculan todos al mismo principal (nunca a otra copia).
-   - El principal se bloquea con `SELECT ... FOR UPDATE`: si en paralelo el cliente está respondiendo (M4), se espera a que termine y la copia nace con la respuesta ya registrada; si la respuesta fue un rechazo, el principal deja de estar activo y se aplica el paso 5 (RN-05).
-   - Un **reenvío del ID de una copia** se trata en el paso 2: se actualizan los datos del cliente de esa copia (no los del principal).
-5. **No hay registro activo** (nunca existió, o solo hay registros con `is_deleted = 1` → **RN-05**) → crear `consents` con el `transaction_id` recibido (`PENDIENTE`, `is_deleted = 0`), registrar `consent_requests` (`CREATED`), crear `consent_links` con token nuevo y **enviar el WhatsApp (M3)**. Responder `201`.
-6. Si falla el envío por Twilio, el registro **se conserva**, el error queda en `whatsapp_messages` y la respuesta lo indica (no es un error 5xx). Una excepción inesperada del envío también se registra como `failed` (en el log solo va el tipo de error, porque el mensaje podría incluir el teléfono).
+3. **`IdentifierId` nuevo** → crear `consents` con el `transaction_id` recibido (`PENDIENTE`, `is_deleted = 0`), registrar `consent_requests` (`CREATED`), crear `consent_links` con token nuevo y **enviar el WhatsApp (M3)**. Responder `201`. Vale aunque el cliente + Dealer tenga otros registros, activos, respondidos o rechazados (RN-03, RN-04, RN-05): no se tocan. (Hasta la v1.10, con un registro activo el ID nuevo se guardaba como copia vinculada, sin enlace ni WhatsApp, y se respondía `200` con el ID del principal.)
+4. Si falla el envío por Twilio, el registro **se conserva**, el error queda en `whatsapp_messages` y la respuesta lo indica (no es un error 5xx). Una excepción inesperada del envío también se registra como `failed` (en el log solo va el tipo de error, porque el mensaje podría incluir el teléfono).
 
 **Detalles de implementación**
 
 - **`additionalInfo` en una actualización (RN-04):** si la solicitud **no** incluye el campo, se conserva el valor anterior; si lo incluye (aunque sea `null`), se reemplaza. `customerEmail` y `dealerName` solo reemplazan el valor anterior si llegan con un valor válido.
-- **El WhatsApp se envía dentro de la transacción**, antes del commit. Si el commit fallara después del envío, KIZUNA reintenta y se crea un enlace nuevo. Separar el envío en otra transacción sería peor: con RN-04, un reintento ya no reenviaría el WhatsApp y el cliente nunca recibiría el enlace.
+- **El WhatsApp se envía dentro de la transacción**, antes del commit. Si el commit fallara después del envío, KIZUNA reintenta y se crea un enlace nuevo.
 - **Token del enlace:** `secrets.token_urlsafe(32)`; en `consent_links` solo se guarda el SHA-256 (`token_hash`) y `expires_at = created_at + LINK_TTL_HOURS`. El token en claro nunca se guarda ni se registra en logs.
 - **Teléfono para el envío:** `whatsapp:+{PHONE_COUNTRY_PREFIX}{phone}`. Se guarda en `whatsapp_messages.to_phone` junto con `TWILIO_CONTENT_SID`.
 - **Envío desacoplado:** el servicio usa la interfaz `WhatsAppSender` (`app/integrations/whatsapp.py`). Hasta M3 la implementación es `FakeWhatsAppSender`, que no envía nada: solo registra en el log (teléfono enmascarado, sin token) y responde `queued`.
@@ -420,15 +411,15 @@ Un error de validación responde `422` con el detalle del campo: `{"detail": [{"
 }
 ```
 - `result`: `CREATED` | `UPDATED`.
-- `affectedIdentifierId`: el registro que se creó o actualizó; en el paso 4 es el ID del registro principal activo (el ID recibido queda registrado como copia vinculada y se puede consultar con `GET /api/v1/consents/{IdentifierId}`).
-- En el paso 4, `status` es el de la copia recién creada (igual al del principal en ese momento).
-- Si `result` es `UPDATED`, `whatsapp` vale `null`.
+- `affectedIdentifierId`: siempre el `IdentifierId` recibido, el registro creado o reenviado (se conserva por contrato; hasta la v1.10, en RN-04 con un ID nuevo era el registro principal activo).
+- `status`: el del registro después de la solicitud (`PENDIENTE`, o `ACEPTADO` en el reenvío de un registro aceptado).
+- `whatsapp` trae el estado del envío en `CREATED` y en `UPDATED` (hasta la v1.10, `null` en `UPDATED`).
 
 ### 2.4 Endpoints de consulta (requieren API Key)
 
 - `GET /api/v1/consents/{IdentifierId}` → un registro (`404` si no existe).
 - `GET /api/v1/consents?customerId=76299887&dealerCode=CL0001` → **lista** de registros de ese cliente (y Dealer, opcional), ordenada por `created_at` descendente (a igual fecha, por `transaction_id` descendente). Incluye los borrados lógicamente y las copias vinculadas. Sin resultados → `200 []`. Sin paginación.
-- Ambas consultas devuelven también las **copias vinculadas** (RN-04): KIZUNA puede consultar con el ID que envió y obtiene las respuestas que el cliente ya dio (o `PENDIENTE` si aún no responde). La respuesta **no** incluye `source_transaction_id`: el formato es el mismo para principales y copias.
+- Ambas consultas devuelven también las **copias vinculadas** creadas hasta la v1.10, con el mismo formato (la respuesta **no** incluye `source_transaction_id`).
 - El `customerId` de la consulta se normaliza igual que al registrarlo. El `IdentifierId` de la ruta se compara exacto.
 - Fechas en ISO 8601 con el offset de `KIZUNA_TIMEZONE`, sin fracciones de segundo (p. ej. `2026-11-02T13:35:00-05:00`).
 - `404 {"detail": "No existe un registro con ese IdentifierId"}` si el ID no existe.
@@ -456,7 +447,7 @@ Un error de validación responde `422` con el detalle del campo: `{"detail": [{"
 
 ### Criterios de aceptación M2
 
-- Tests: creación (201); RN-04 con el mismo `IdentifierId` (200); RN-04 con un nuevo `IdentifierId` y registro activo (200, sin WhatsApp); RN-03 mismo cliente con otro Dealer (201); RN-05 nueva compra tras un rechazo (201, registro y WhatsApp nuevos); validaciones (422); campos opcionales que no rechazan (`customerEmail` inválido, sin `requestDateTime`); API Key (401) y bypass con `API_KEY_ENABLED=false`.
+- Tests: creación (201); RN-04 con el mismo `IdentifierId` (200, datos actualizados, enlace y WhatsApp nuevos, también si estaba `ACEPTADO` o `NO_ACEPTADO`); `IdentifierId` nuevo con otro registro del mismo cliente + Dealer (201, registro independiente, el anterior no cambia); RN-03 mismo cliente con otro Dealer (201); RN-05 nueva compra tras un rechazo (201, registro y WhatsApp nuevos); validaciones (422); campos opcionales que no rechazan (`customerEmail` inválido, sin `requestDateTime`); API Key (401) y bypass con `API_KEY_ENABLED=false`.
 - Tests unitarios de normalización: tildes y Ñ conservadas, espacios colapsados, teléfono `+51 987-654-321` → `987654321`.
 
 ---
@@ -543,28 +534,28 @@ Busca por `sha256(token)`.
 
 **Lógica (en una sola transacción de base de datos)**
 1. Validar el enlace: si es `EXPIRED` o `USED` → `410 Gone` con `{"detail", "linkStatus"}`: `"El enlace venció"` (`EXPIRED`) o `"El enlace ya fue utilizado"` (`USED`). Token inexistente → `404`. En ningún caso se modifica nada.
-2. Bloquear la fila (`SELECT ... FOR UPDATE`) para evitar doble envío. **El bloqueo se toma antes de validar el paso 1**: así, de dos envíos simultáneos el segundo espera, ve `used_at` y recibe `410 USED`. Después se bloquea también la fila del registro principal (la misma que bloquea `POST /api/v1/consents` antes de crear una copia vinculada).
+2. Bloquear la fila (`SELECT ... FOR UPDATE`) para evitar doble envío. **El bloqueo se toma antes de validar el paso 1**: así, de dos envíos simultáneos el segundo espera, ve `used_at` y recibe `410 USED`. Después se bloquea también la fila del registro (la misma que bloquea un reenvío de `POST /api/v1/consents`).
 3. Registrar `consent_evidence` (IP, user agent, versión y URL de la política, respuestas, fecha).
    - `answers` guarda **exactamente lo que envió el cliente**, también el marketing marcado en un rechazo (RN-01 anula el marketing en `consents`, no en la evidencia).
    - IP: la **primera** de `X-Forwarded-For` (se mantiene así para no depender de la nube de despliegue; en Cloud Run ese valor lo puede escribir el propio cliente). Sin el header, la IP de la conexión (local). Si no es una IP válida se guarda `null` y la respuesta se registra igual.
    - `user_agent` tal cual (o `null` si no viene). `policy_url` guarda `""` si `PRIVACY_POLICY_URL` no está configurada (PENDIENTE-14).
    - `submitted_at`, `responded_at`, `used_at` y `deleted_at` (en RN-01) llevan el mismo instante.
-4. Si `personalDataConsent = true` → `status = ACEPTADO` y se guardan los 3 valores (`null` → `false`).
+4. Si `personalDataConsent = true` → `status = ACEPTADO` y se guardan los 3 valores (`null` → `false`). Si el registro ya tenía una respuesta (de un envío anterior, RN-04), se reemplaza.
 5. Si `personalDataConsent` es `false` o `null` → **RN-01** (prevalece; se acepta el envío con todos los checks desmarcados):
    - `status = NO_ACEPTADO`, `consent_personal_data = false`.
    - **Borrado lógico:** `full_name = null`, `is_deleted = 1`, `deleted_at = now()`.
    - `consent_marketing_yamaha = false` y `consent_marketing_dealer = false` (RN-01: no se conservan las respuestas de marketing).
    - Se conservan: `transaction_id`, `customer_id`, `dealer_code`, `dealer_name`, `phone` (por trazabilidad), `email`, `additional_info`, `consent_evidence` y `whatsapp_messages`.
 6. `responded_at = now()` y `consent_links.used_at = now()`.
-7. **Copias vinculadas (RN-04):** con la fila del principal bloqueada, copiar la respuesta a sus copias vinculadas que sigan `PENDIENTE` con `apply_response_to_linked_copies()` (`app/services/linked_copies.py`, ya implementada en M2). En `ACEPTADO` se copian el estado, los tres checks y `responded_at`; en `NO_ACEPTADO` se aplica RN-01 a cada copia (`is_deleted = 1`, `deleted_at`, `full_name = null`, marketing en `false`; se conservan `customer_id`, `dealer_code`, teléfono y transacción).
-8. Crear en `kizuna_notifications` (`PENDIENTE`) **un registro por el principal y uno por cada copia vinculada actualizada en el paso 7**, y disparar los envíos (M5) **después del commit**.
+7. **Una respuesta por transacción y envío (v1.11):** los demás enlaces sin usar de esa transacción quedan usados (`used_at = now()`); la landing los muestra como usados. (Hasta la v1.10 este paso copiaba la respuesta a las copias vinculadas `PENDIENTE`.)
+8. Crear en `kizuna_notifications` (`PENDIENTE`) **un registro** para esta respuesta y disparar el envío (M5) **después del commit**. Antes, las notificaciones anteriores de esa transacción que aún no se enviaron (`PENDIENTE` o `FALLIDO`) pasan a `FALLIDO` con `last_error` = "Reemplazada por una respuesta más reciente" (con el error anterior entre paréntesis), para que KIZUNA no reciba una respuesta vieja después de la nueva.
    - Implementado en `app/services/kizuna_notifications.py`: `enqueue_notifications()` crea las filas con el payload de `build_kizuna_payload()` (`app/integrations/kizuna_client.py`) y `target_url = KIZUNA_CALLBACK_URL`. El router dispara `KizunaNotifier.dispatch()` como `BackgroundTask` (envío y reintentos: M5).
 9. Responder `200 {"status":"ACEPTADO"|"NO_ACEPTADO"}`. La landing redirige a `/gracias` en ambos casos.
 
 ### Criterios de aceptación M4
 
 - Tests: aceptación completa; aceptación con marketing en `false`; RN-01 con los tres checks desmarcados (verificar `full_name = null`, `marketing_* = false`, `is_deleted = 1` y `customer_id`, `dealer_code` y transacción conservados); checks en `null` registrados como `false`; enlace vencido (410); enlace usado (410); doble envío concurrente (solo uno se registra).
-- Copias vinculadas: la respuesta del principal se copia a sus copias `PENDIENTE` (aceptación y RN-01) y se crea una notificación a KIZUNA por cada ID de transacción.
+- Varios envíos de una transacción (v1.11): al responder con un enlace, los demás quedan usados; una respuesta nueva reemplaza a la anterior y deja reemplazadas sus notificaciones sin enviar; un registro rechazado y reenviado se puede aceptar.
 
 ---
 
@@ -573,8 +564,8 @@ Busca por `sha256(token)`.
 ### Requerimientos
 
 - Tras el envío del cliente (M4), el backend hace `POST` a `KIZUNA_CALLBACK_URL` con la respuesta final.
-- **Una petición por cada ID de transacción:** si el registro tiene copias vinculadas (RN-04), se envía una respuesta para el principal y otra por cada copia, cada una con su propio `IdentifierId` y su propia fila en `kizuna_notifications` (reintentos independientes).
-- **Copia que nace ya con respuesta** (el principal estaba `ACEPTADO` cuando llegó el ID nuevo, M2 paso 4): **también se le envía su respuesta final a KIZUNA**, aunque el cliente no vuelva a responder, para que KIZUNA reciba la respuesta de cada ID. En M5, `POST /api/v1/consents` crea esa notificación en `kizuna_notifications` (`PENDIENTE`) en la misma transacción en que crea la copia, y dispara el envío **después del commit**. Una copia que nace `PENDIENTE` no se notifica al crearse (se notifica cuando el cliente responde, M4 pasos 7 y 8), ni tampoco el reenvío del mismo `IdentifierId` (M2 paso 2).
+- **Una petición por cada respuesta del cliente**, con el `IdentifierId` de su registro y su propia fila en `kizuna_notifications` (reintentos independientes). Desde la v1.11 un mismo `IdentifierId` puede responderse más de una vez (reenvío de KIZUNA, RN-04): las notificaciones anteriores sin enviar quedan reemplazadas (M4, paso 8) y un envío en curso se detiene en su próximo intento (si KIZUNA ya la recibió, queda `ENVIADO`).
+- `POST /api/v1/consents` no crea notificaciones: solo la respuesta del cliente (M4). (Hasta la v1.10 se notificaba también cada copia vinculada, incluida la que nacía con la respuesta del principal.)
 - Implementado en `app/integrations/kizuna_client.py` (`build_kizuna_payload()`, `KizunaClient`: un intento) y `app/services/kizuna_notifications.py` (`KizunaNotifier`: outbox, reclamo, reintentos y reproceso).
 - **Interruptor:** `KIZUNA_CALLBACK_ENABLED=true|false`. Con `false`, **no se dispara ninguna petición**: la notificación se guarda en `kizuna_notifications` con estado `PENDIENTE` y se registra en el log que el envío está desactivado. Por defecto en `.env.example`: `false`.
 - **Mientras no exista el endpoint real de KIZUNA**, el envío apunta a un **mock** (ver más abajo). Pasar al endpoint real solo debe requerir la URL y la autenticación por variables de entorno. Los campos se arman en **una sola función** (`build_kizuna_payload()` en `integrations/kizuna_client.py`).
@@ -586,7 +577,7 @@ Busca por `sha256(token)`.
   - `last_error`: `HTTP <código>: <cuerpo>` (cuerpo truncado a 500 caracteres; puede traer el identificador del cliente, por eso **no** va al log) o el tipo de error de red o timeout. En un envío exitoso queda en `null`.
   - En el log solo van el `IdentifierId`, el ID de la notificación, el intento y el código HTTP: nunca el payload ni el valor de autenticación.
 - La notificación guarda su `payload` y su `target_url` al crearse: se envía eso aunque después cambie la variable de entorno.
-- Las notificaciones de un mismo envío (el principal y sus copias) se envían **en paralelo**: los reintentos de una no retrasan a las demás.
+- Las notificaciones se envían **en paralelo**: los reintentos de una no retrasan a las demás.
 - Ejecución: `BackgroundTasks` de FastAPI después del commit. En Cloud Run se requiere **CPU siempre asignada** (M7) para que la tarea no se congele. *(Alternativa si se requiere más robustez: Cloud Tasks.)*
 - **Reclamo (una sola instancia envía cada notificación):** antes de enviar, la notificación se reclama con `SELECT ... FOR UPDATE SKIP LOCKED` en una transacción corta, que marca `kizuna_notifications.claimed_at`. El reclamo se renueva en cada intento. Una notificación reclamada por otra instancia (con el reclamo vigente) no se envía. Con `KIZUNA_CALLBACK_ENABLED=false` no se reclama.
 - **Reproceso al arrancar** (decisión del 27/10/2026): si `KIZUNA_CALLBACK_ENABLED=true`, al arrancar la app se reclaman y envían en segundo plano (sin retrasar el arranque; de la más antigua a la más reciente, hasta 10 a la vez) todas las notificaciones `PENDIENTE`:
@@ -750,8 +741,8 @@ Desde la v1.8 el contrato, la autenticación y la respuesta del callback se rige
 2. Casos:
    - Alta → WhatsApp → aceptación total → callback a KIZUNA.
    - Alta → envío con todos los checks desmarcados (RN-01) → verificar borrado lógico (`is_deleted = 1`, nombre nulo) y callback.
-   - RN-04: reenvío del mismo cliente y Dealer con registro activo → solo se actualizan los datos.
-   - RN-04 con un ID nuevo mientras el cliente no responde → la copia queda `PENDIENTE`; al responder el cliente, la copia recibe la respuesta y KIZUNA recibe dos callbacks (uno por ID).
+   - RN-04: reenvío del mismo `IdentifierId` → datos actualizados y WhatsApp con enlace nuevo; al responder, KIZUNA recibe otro callback con ese ID.
+   - `IdentifierId` nuevo del mismo cliente y Dealer con un registro activo → registro y WhatsApp nuevos; cada respuesta llega a KIZUNA con su ID.
    - RN-03: mismo cliente con otro Dealer → registro y WhatsApp nuevos.
    - RN-05: nueva transacción del mismo cliente y Dealer tras un rechazo → registro y WhatsApp nuevos.
    - Enlace vencido (bajar temporalmente `LINK_TTL_HOURS`) y enlace usado.
@@ -865,13 +856,13 @@ Los puntos resueltos se conservan con su ID para mantener la trazabilidad (detal
 | 27/10/2026 | Bloqueo en `POST /consents` | *Advisory locks* de PostgreSQL por `transaction_id` y por documento + Dealer (un bloqueo de fila no cubre el caso en que el registro aún no existe). |
 | 27/10/2026 | `additional_info` en RN-04 | Si no se envía, se conserva el valor anterior; si se envía (incluso `null`), se reemplaza. |
 | 27/10/2026 | Reenvío con otro documento o Dealer | Se conservan el documento y el Dealer del registro; solo se actualizan los datos del cliente y se registra un `WARNING`. |
-| 27/10/2026 | Respuesta `409` | `{"detail", "transaction_id", "status", "is_deleted"}`. |
+| 27/10/2026 | Respuesta `409` | **Reemplazada el 29/11/2026 (v1.11, RN-04).** `{"detail", "transaction_id", "status", "is_deleted"}`. |
 | 27/10/2026 | WhatsApp dentro de la transacción | El envío ocurre antes del commit, para que un reintento de KIZUNA tras un fallo genere un enlace nuevo. |
-| 27/10/2026 | RN-04 con un ID de transacción nuevo | **Cambia la regla anterior.** El ID nuevo se registra como **copia vinculada** (`consents.source_transaction_id`) con las respuestas del registro principal, para que KIZUNA lo pueda consultar. Si el cliente aún no responde, la copia espera y recibe la respuesta del principal (M4). KIZUNA recibe una respuesta final por cada ID (M5). El índice único parcial pasa a `WHERE is_deleted = 0 AND source_transaction_id IS NULL` (migración `73cfe5a5377e`). |
+| 27/10/2026 | RN-04 con un ID de transacción nuevo | **Reemplazada el 29/11/2026 (v1.11, RN-04).** **Cambia la regla anterior.** El ID nuevo se registra como **copia vinculada** (`consents.source_transaction_id`) con las respuestas del registro principal, para que KIZUNA lo pueda consultar. Si el cliente aún no responde, la copia espera y recibe la respuesta del principal (M4). KIZUNA recibe una respuesta final por cada ID (M5). El índice único parcial pasa a `WHERE is_deleted = 0 AND source_transaction_id IS NULL` (migración `73cfe5a5377e`). |
 | 27/10/2026 | Consultas (2.4) | Sin paginación. Fechas ISO 8601 UTC con `Z` y microsegundos. Lista vacía → `200 []`. |
-| 27/10/2026 | Reenvío del ID de una copia vinculada | Solo se actualizan los datos del cliente de esa copia, no los del principal (paso 2 de la sección 2.3). |
+| 27/10/2026 | Reenvío del ID de una copia vinculada | **Reemplazada el 29/11/2026 (v1.11, RN-04).** Solo se actualizan los datos del cliente de esa copia, no los del principal (paso 2 de la sección 2.3). |
 | 27/10/2026 | `source_transaction_id` en las consultas | No se expone: la respuesta de la sección 2.4 es la misma para principales y copias. |
-| 27/10/2026 | Copia vinculada que nace con respuesta | **También recibe su respuesta final a KIZUNA** (M5), aunque el cliente no vuelva a responder: KIZUNA recibe una respuesta por cada ID de transacción. |
+| 27/10/2026 | Copia vinculada que nace con respuesta | **Reemplazada el 29/11/2026 (v1.11, RN-04).** **También recibe su respuesta final a KIZUNA** (M5), aunque el cliente no vuelva a responder: KIZUNA recibe una respuesta por cada ID de transacción. |
 | 27/10/2026 | Interruptor `TWILIO_SEND_ENABLED` | Por defecto `false`: en desarrollo no se envían WhatsApp reales. |
 | 27/10/2026 | Configuración de Twilio incompleta | Con `TWILIO_SEND_ENABLED=true` y datos de Twilio faltantes o mal formados, la aplicación **no arranca** y el despliegue falla (mismo criterio que la API Key). |
 | 27/10/2026 | `TWILIO_TIMEOUT_SECONDS` | Nueva variable (por defecto 10 s): un Twilio colgado no debe retener el bloqueo del cliente indefinidamente. |
@@ -901,7 +892,7 @@ Los puntos resueltos se conservan con su ID para mantener la trazabilidad (detal
 | 27/10/2026 | M5 · Payload y URL | Se fijan al crear la notificación. Las notificaciones de un mismo envío se envían en paralelo. |
 | 27/10/2026 | M5 · Reproceso al arrancar | Nueva variable `KIZUNA_CALLBACK_REPROCESS_AFTER_MINUTES` (10). Al arrancar con el envío encendido se envían **todas** las `PENDIENTE` sin reclamar (antiguas y recientes, también las acumuladas con el envío apagado) y las de reclamo vencido. |
 | 27/10/2026 | M5 · Reclamo con SKIP LOCKED | Cada notificación se reclama con `SELECT ... FOR UPDATE SKIP LOCKED` (`kizuna_notifications.claimed_at`, migración `94fef8d63ecf`) para que dos instancias no la envíen dos veces. |
-| 27/10/2026 | M5 · `transaction_id` en RN-04 | Se mantiene la regla del 27/10 ("RN-04 con un ID de transacción nuevo"): cada ID (principal y copias) se notifica con **su propio** `transaction_id`. |
+| 27/10/2026 | M5 · `transaction_id` en RN-04 | **Reemplazada el 29/11/2026 (v1.11, RN-04).** Se mantiene la regla del 27/10 ("RN-04 con un ID de transacción nuevo"): cada ID (principal y copias) se notifica con **su propio** `transaction_id`. |
 | 27/10/2026 | M7 · Imagen | `Dockerfile` en dos etapas (uv solo en la de construcción), usuario sin privilegios, `uvicorn` en `$PORT` con `--proxy-headers --forwarded-allow-ips '*'` para ver `https` detrás de Cloud Run. |
 | 27/10/2026 | M7 · Variables no secretas | Se pasan con `--env-vars-file deploy/cloudrun.env.yaml` en lugar de `--set-env-vars` (hay valores con comas). Plantilla inicial con `TWILIO_SEND_ENABLED=false`, `KIZUNA_CALLBACK_ENABLED=false` y `DOCS_ENABLED=true` (PENDIENTE-12). |
 | 27/10/2026 | M7 · Usuarios de base de datos | `consent_owner` corre las migraciones; `consent_app` (creado por SQL, solo DML) es el de la aplicación, porque los usuarios creados con `gcloud` reciben `cloudsqlsuperuser`. |
@@ -920,3 +911,4 @@ Los puntos resueltos se conservan con su ID para mantener la trazabilidad (detal
 | 21/11/2026 | Salida hacia KIZUNA (v1.8) | KIZUNA documentó su Token API (OAuth 2.0 password grant) y su Consent Response API (`kizuna_docs/`). El callback de M5 cambia dos nombres (`identifierId`, `marketingConsentDealer`), interpreta la respuesta de KIZUNA (`kizuna_notifications.kizuna_status`) y se autentica con el Token API. `POST /api/v1/consents` acepta también `identifierId` (las respuestas siguen con `IdentifierId`). Especificado en `requerimientos/INTEGRACION_KIZUNA_CONSENT_RESPONSE.spec.md`, que manda para el callback y su autenticación. Resuelve PENDIENTE-13 |
 | 29/11/2026 | M6 · Texto de la política de privacidad (v1.9) | El pop-up muestra, tal cual (con sus erratas), el aviso de privacidad "Ficha de clientes" que entregó el responsable en Word, en lugar de la copia de la página oficial de Yamaha. El pop-up sigue titulándose "Políticas de Privacidad" y el título del Word va como primera línea. Sus dos tablas de terceros se apilan en móvil. Sin enlaces salvo el correo. `PRIVACY_POLICY_VERSION` pasa a `v2` para que la evidencia distinga el texto que vio el cliente. No cambian el comportamiento del pop-up, los textos de los checks ni la API. |
 | 29/11/2026 | M6 · Checks de la landing (v1.10) | Se muestran solo dos checks con textos nuevos (ver M6): el 1 ("Declaro haber leído el presente aviso de privacidad…", con "finalidades necesarias" en plural) y el 2 ("Acepto el tratamiento de mis datos personales para recibir beneficios exclusivos…"). Solo "aviso de privacidad" del check 1 abre el pop-up (negrita, azul y subrayado); Aceptar/Cancelar actúan sobre el check 1. El check 3 (marketing del Dealer) se oculta y la landing envía siempre `marketingConsentDEALER: false`; `dealerName` ya no se muestra. La intro dice "revisa el aviso de privacidad". Yamaha confirmó que, por ahora, el consentimiento de marketing del Dealer irá siempre en `false`. No cambian la API, el contrato con KIZUNA ni RN-01. |
+| 29/11/2026 | RN-04 · Cada solicitud sigue el flujo completo (v1.11) | Pedido del responsable: el servicio lo consume KIZUNA y, si reenvía, el cliente debe recibir el WhatsApp y KIZUNA la respuesta final, aunque el `customerId` ya haya respondido. Un `IdentifierId` nuevo crea siempre registro, enlace y WhatsApp (`201`); los registros anteriores del cliente + Dealer no se tocan y sus enlaces siguen vigentes. El reenvío del mismo `IdentifierId` (`200 UPDATED`, `whatsapp` con su estado) actualiza los datos y envía un enlace nuevo: un `ACEPTADO` conserva su respuesta hasta la nueva, un `NO_ACEPTADO` se reactiva como `PENDIENTE` (sin `409`); los enlaces anteriores sirven hasta que el cliente responda con uno (los demás quedan usados). La última respuesta reemplaza a la anterior; sus notificaciones sin enviar pasan a `FALLIDO` ("Reemplazada por una respuesta más reciente"). Se quitan las copias vinculadas (las existentes quedan como histórico) y el índice único de cliente + Dealer (migración `c3d8e1f0a9b2`). |

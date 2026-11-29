@@ -3,6 +3,11 @@
 El enlace se busca por sha256(token): el token en claro nunca se guarda ni se loguea. El envío ocurre en una sola
 transacción con la fila del enlace bloqueada (SELECT ... FOR UPDATE), así que de dos envíos simultáneos solo uno se
 registra: el segundo espera, ve used_at y recibe 410 USED.
+
+Desde la spec v1.11 una transacción puede tener varios enlaces (cada reenvío de KIZUNA, RN-04, envía uno nuevo). Una
+respuesta por transacción y envío (decisión del responsable del 29/11/2026): al responder con un enlace, los demás
+enlaces sin usar de esa transacción quedan usados (la landing muestra "Ya registraste tus respuestas"). La última
+respuesta reemplaza a la anterior.
 """
 
 import logging
@@ -10,14 +15,13 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.models import Consent, ConsentEvidence, ConsentLink, ConsentStatus
 from app.schemas.public import ConsentSubmitRequest, LinkStatus
 from app.services.kizuna_notifications import enqueue_notifications
-from app.services.linked_copies import apply_response_to_linked_copies
 from app.utils.tokens import hash_token
 
 logger = logging.getLogger(__name__)
@@ -47,9 +51,7 @@ class SubmissionEvidence:
 class SubmissionOutcome:
     status: ConsentStatus
     transaction_id: str
-    # Copias vinculadas que recibieron la respuesta (RN-04).
-    linked_transaction_ids: list[str]
-    # Una notificación a KIZUNA por cada ID de transacción respondido; se disparan después del commit.
+    # La notificación a KIZUNA de esta respuesta; se dispara después del commit.
     notification_ids: list[uuid.UUID]
 
 
@@ -92,7 +94,7 @@ async def submit_consent(
     evidence: SubmissionEvidence,
     settings: Settings,
 ) -> SubmissionOutcome:
-    """Registra la respuesta del cliente en el registro del enlace y en sus copias vinculadas PENDIENTE."""
+    """Registra la respuesta del cliente en el registro del enlace e invalida los demás enlaces sin usar."""
     async with session.begin():
         # Paso 2: el bloqueo va antes de validar; si no, dos envíos simultáneos verían el enlace sin usar.
         link = await session.scalar(
@@ -111,8 +113,7 @@ async def submit_consent(
             )
             raise LinkUnavailableError(status)
 
-        # Fila del principal bloqueada: POST /consents la bloquea antes de crear una copia vinculada (RN-04), así
-        # que una copia nueva o ve esta respuesta ya registrada o existe cuando se propaga en el paso 7.
+        # Fila del registro bloqueada: un reenvío de KIZUNA en paralelo (RN-04) espera a que termine esta respuesta.
         consent = await session.get(Consent, link.transaction_id, with_for_update=True)
 
         # Paso 3: la evidencia guarda lo que el cliente envió, tal cual (incluidos los null).
@@ -130,28 +131,37 @@ async def submit_consent(
             )
         )
 
-        # Pasos 4 a 6.
+        # Pasos 4 a 6. Una respuesta anterior (de otro envío) queda reemplazada.
+        previous_status = consent.status
         _apply_answers(consent, answers, now)
         link.used_at = now
 
-        # Paso 7: copias vinculadas PENDIENTE (RN-04).
-        copies = await apply_response_to_linked_copies(session, consent)
+        # Paso 7: una respuesta por transacción y envío. Los demás enlaces sin usar quedan usados.
+        other_links = await session.execute(
+            update(ConsentLink)
+            .where(
+                ConsentLink.transaction_id == consent.transaction_id,
+                ConsentLink.id != link.id,
+                ConsentLink.used_at.is_(None),
+            )
+            .values(used_at=now, updated_at=now)
+        )
 
-        # Paso 8: una notificación por el principal y una por cada copia actualizada.
-        notification_ids = await enqueue_notifications(session, [consent, *copies], settings=settings)
+        # Paso 8: la notificación a KIZUNA (reemplaza a las anteriores de esta transacción aún sin enviar).
+        notification_ids = await enqueue_notifications(session, [consent], settings=settings)
 
         logger.info(
             "Respuesta del cliente registrada",
             extra={
                 "transaction_id": consent.transaction_id,
                 "status": consent.status.value,
-                "linked_transaction_ids": [copy.transaction_id for copy in copies],
+                "previous_status": previous_status.value,
+                "other_links_closed": other_links.rowcount,
             },
         )
         return SubmissionOutcome(
             status=consent.status,
             transaction_id=consent.transaction_id,
-            linked_transaction_ids=[copy.transaction_id for copy in copies],
             notification_ids=notification_ids,
         )
 
@@ -161,8 +171,11 @@ def _apply_answers(consent: Consent, answers: ConsentSubmitRequest, now: datetim
     consent.consent_personal_data = bool(answers.personal_data)
     consent.responded_at = now
     if answers.personal_data:
-        # Paso 4.
+        # Paso 4. Un registro respondido antes (otro envío, RN-04) toma esta respuesta. Un rechazo nunca llega aquí con
+        # is_deleted = 1: el reenvío lo reactiva y responder cierra los demás enlaces.
         consent.status = ConsentStatus.ACEPTADO
+        consent.is_deleted = 0
+        consent.deleted_at = None
         consent.consent_marketing_yamaha = bool(answers.marketing_yamaha)
         consent.consent_marketing_dealer = bool(answers.marketing_dealer)
         return

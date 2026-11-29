@@ -196,7 +196,11 @@ class WhatsAppSendStatus(BaseModel):
 
 
 class ConsentCreateResponse(BaseModel):
-    """Respuesta de POST /api/v1/consents (201 CREATED o 200 UPDATED). No incluye datos personales."""
+    """Respuesta de POST /api/v1/consents (201 CREATED o 200 UPDATED). No incluye datos personales.
+
+    Desde la spec v1.11 las dos llevan el WhatsApp del enlace nuevo: un IdentifierId nuevo crea su registro (CREATED)
+    y el reenvío de uno existente (RN-04) vuelve a enviar el WhatsApp (UPDATED).
+    """
 
     model_config = ConfigDict(
         **KIZUNA_MODEL_CONFIG,
@@ -216,23 +220,12 @@ class ConsentCreateResponse(BaseModel):
     # ID recibido en la solicitud.
     transaction_id: str = Field(alias="IdentifierId")
     result: Literal["CREATED", "UPDATED"]
-    # Registro creado o actualizado. En RN-04 con un ID nuevo es el ID del registro principal activo (el ID recibido
-    # queda como copia vinculada y KIZUNA recibe su propia respuesta final con ese ID, M5).
+    # Registro creado o reenviado: siempre el mismo IdentifierId recibido (desde la spec v1.11 no hay copias
+    # vinculadas). Se conserva por contrato.
     affected_transaction_id: str = Field(alias="affectedIdentifierId")
     status: ConsentStatus
-    # null cuando result es UPDATED (no se reenvía el WhatsApp).
-    whatsapp: WhatsAppSendStatus | None
-
-
-class ConsentConflictResponse(BaseModel):
-    """409: el IdentifierId ya existe y está borrado lógicamente (NO_ACEPTADO). No se modifica nada."""
-
-    model_config = KIZUNA_MODEL_CONFIG
-
-    detail: str
-    transaction_id: str = Field(alias="IdentifierId")
-    status: ConsentStatus
-    is_deleted: int = Field(alias="isDeleted")
+    # Estado del envío del WhatsApp con el enlace nuevo (CREATED y UPDATED).
+    whatsapp: WhatsAppSendStatus
 
 
 class ConsentDetail(BaseModel):
