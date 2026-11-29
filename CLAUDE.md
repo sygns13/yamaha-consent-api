@@ -26,8 +26,9 @@ commands. Read it first. This file only adds what is specific to this repo and t
   (section 4 with Entra ID, K4). Its `client_credentials` grant stays in the code as an option. Progress:
   `../REPORTE_CRITERIOS_KIZUNA_OAUTH2.md`.
 - Deploy: `README.md` "Despliegue manual en Google Cloud" (step 7 = BackOffice), `../GUIA_DESPLIEGUE_PRODUCCION_GCP.md`
-  section 19 and `../GUIA_DESPLIEGUE_VPS_PRUEBAS.md` section 13. Since 17/11/2026 the test VPS runs `4214ea3` with head
-  `b6b72cd353a6` and `REVOKE UPDATE, DELETE ON audit_logs FROM consent_app` applied.
+  section 19 and `../GUIA_DESPLIEGUE_VPS_PRUEBAS.md` section 13. Since 29/11/2026 the test VPS runs `master` `6c87141` with
+  head `c3d8e1f0a9b2` and `APP_ENV=local` (with `production` the http callback to the mock is refused; VPS guide
+  11.2). `REVOKE UPDATE, DELETE ON audit_logs FROM consent_app` applied (17/11/2026).
 
 ## BackOffice rules (spec section 0.2)
 
