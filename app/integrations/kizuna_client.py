@@ -140,8 +140,13 @@ class KizunaClient:
     def build_http_client(
         cls, settings: Settings, transport: httpx.AsyncBaseTransport | None = None
     ) -> httpx.AsyncClient:
+        # El mismo cliente pide el token y envía el callback: los dos llevan este User-Agent.
+        user_agent = settings.kizuna_http_user_agent.strip()
         return httpx.AsyncClient(
-            timeout=settings.kizuna_callback_timeout_seconds, transport=transport, follow_redirects=False
+            timeout=settings.kizuna_callback_timeout_seconds,
+            transport=transport,
+            follow_redirects=False,
+            headers={"User-Agent": user_agent} if user_agent else None,
         )
 
     @classmethod

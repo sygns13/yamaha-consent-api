@@ -218,6 +218,40 @@ async def test_password_grant_sends_exactly_grant_type_username_and_password(
     assert [item["authenticated"] for item in mock_state.received] == [True]
 
 
+async def test_token_and_callback_carry_the_configured_user_agent(
+    session_factory: Sessions,
+    password_settings: Settings,
+    make_notifier: Callable[..., KizunaNotifier],
+    transport: RecordingTransport,
+) -> None:
+    # KIZUNA Producción (balanceador de AWS) responde 403 al User-Agent de httpx (14/12/2026).
+    assert Settings.model_fields["kizuna_http_user_agent"].default == (
+        "Mozilla/5.0 (compatible; YMDP-ConsentPlatform/1.0)"
+    )
+    password_settings.kizuna_http_user_agent = "  Mozilla/5.0 (compatible; Prueba/1.0)  "
+    notification = await send_one(session_factory, password_settings, make_notifier())
+
+    assert notification.status == NotificationStatus.ENVIADO
+    (token_request,) = transport.to(TOKEN_PATH)
+    (callback,) = transport.to(CALLBACK_PATH)
+    assert token_request.headers["User-Agent"] == "Mozilla/5.0 (compatible; Prueba/1.0)"
+    assert callback.headers["User-Agent"] == "Mozilla/5.0 (compatible; Prueba/1.0)"
+
+
+async def test_empty_user_agent_falls_back_to_httpx(
+    session_factory: Sessions,
+    password_settings: Settings,
+    make_notifier: Callable[..., KizunaNotifier],
+    transport: RecordingTransport,
+) -> None:
+    password_settings.kizuna_http_user_agent = " "
+    await send_one(session_factory, password_settings, make_notifier())
+
+    assert {request.headers["User-Agent"] for request in transport.requests} == {
+        f"python-httpx/{httpx.__version__}"
+    }
+
+
 async def test_password_grant_encodes_special_characters(
     session_factory: Sessions,
     password_settings: Settings,

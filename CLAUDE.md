@@ -250,6 +250,9 @@ commands. Read it first. This file only adds what is specific to this repo and t
   `/ymdp_api/api/consent/consent-response` (v2 validation, KIZUNA's body, `MOCK_CONSENT_STATUS`); `/kizuna/consent-result`
   is an alias; `received` items add `kizuna_status` and list only `Received=true`. Default `KIZUNA_CALLBACK_URL` is the
   new route (`localhost` in `Settings`/`.env.example`, `kizuna-mock` in the compose).
+- `KIZUNA_HTTP_USER_AGENT` (spec v1.3, 14/12/2026; default `Mozilla/5.0 (compatible; YMDP-ConsentPlatform/1.0)`, empty =
+  httpx's): set in `KizunaClient.build_http_client`, so token and callback both carry it. KIZUNA Production's AWS load
+  balancer answers `403` to `python-httpx/x.y`.
 - `deploy/cloudrun.env.yaml` carries the Google Cloud values with markers (`<KIZUNA_BASE_URL>/token`,
   `<KIZUNA_BASE_URL>/api/consent/consent-response`, `<usuario>`), grant `password`, timeout `60`.
 - Tests: `tests/test_kizuna_consent_response.py` (R1.1–R1.5, R1.7, Postman folder "KIZUNA salida (Token + Consent
